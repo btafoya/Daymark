@@ -861,6 +861,28 @@ Q=$(todo_query '<C:prop-filter name="SUMMARY"><C:text-match>wired</C:text-match>
 echo "$Q" | grep -q "Wired task" || fail "VTODO text-match misses"
 echo "$Q" | grep -q "Interoperability task" && fail "VTODO text-match did not filter"
 
+step "CalDAV: PUT stores a task series' RRULE, EXDATE and per-occurrence overrides"
+UUIDR=00000000-0000-4000-8000-00000000da7b
+SERIES="$BASE/calendars/alice/todo/$UUIDR.ics"
+put_series() { # COUNT, extra master lines, extra components
+  printf 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//interop//EN\r\nBEGIN:VTODO\r\nUID:series@interop\r\nDTSTAMP:20260911T120000Z\r\nSUMMARY:Series task\r\nDUE;VALUE=DATE:20261001\r\nRRULE:FREQ=MONTHLY;COUNT=%s\r\n%bEND:VTODO\r\n%bEND:VCALENDAR\r\n' "$1" "$2" "$3" \
+    | curl -s -u "$AUTH" -X PUT "$SERIES" -H 'content-type: text/calendar' --data-binary @- -o /dev/null -w '%{http_code}' \
+    | grep -q '^20' || fail "series PUT"
+}
+get_series() { curl -s -u "$AUTH" "$SERIES" | tr -d '\r'; }
+OVERRIDE='BEGIN:VTODO\r\nUID:series@interop\r\nDTSTAMP:20260911T120000Z\r\nRECURRENCE-ID;VALUE=DATE:20261101\r\nDUE;VALUE=DATE:20261101\r\nSUMMARY:Edited occurrence\r\nEND:VTODO\r\n'
+put_series 3 '' ''
+put_series 4 'EXDATE;VALUE=DATE:20261201\r\n' "$OVERRIDE"
+S=$(get_series)
+echo "$S" | grep -q "COUNT=4" || fail "changed RRULE not stored: $S"
+echo "$S" | grep -q "^EXDATE.*20261201" || fail "EXDATE not stored: $S"
+echo "$S" | grep -q "SUMMARY:Edited occurrence" || fail "new override not stored: $S"
+put_series 4 '' ''
+S=$(get_series)
+echo "$S" | grep -q -E "^EXDATE|Edited occurrence" && fail "removed EXDATE/override still there: $S"
+put_series 4 '' "$OVERRIDE"
+get_series | grep -q "SUMMARY:Edited occurrence" || fail "override cannot be added again after removal"
+
 step "VTODO PUT still rejected with the CalDAV body on a VEVENT-only calendar"
 CODE=$(curl -sS -u "$AUTH" -X PUT "$BASE/calendars/alice/work/$UUIDT.ics" -H 'content-type: text/calendar' \
   --data-binary @"$DATA/task.ics" -o /dev/null -w '%{http_code}' 2>&1)

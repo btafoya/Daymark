@@ -108,9 +108,11 @@ pub struct NewTaskData {
     pub organizer_user_id: Option<Uuid>,
     pub organizer_email: Option<String>,
     pub organizer_name: Option<String>,
+    /// Some = this row is the RECURRENCE-ID override of that master.
+    pub override_of: Option<(Uuid, Occurrence)>,
 }
 
-/// Creates a task master plus attendees and alarms, and records the change
+/// Creates a task master (or override) plus attendees and alarms, and records the change
 /// atomically. Cross-type href uniqueness is checked in-transaction (the view
 /// cannot carry an index); the per-table unique indexes catch same-type races.
 pub async fn create_task(
@@ -130,6 +132,25 @@ pub async fn create_task(
             "href {href} already exists in this calendar"
         )));
     }
+    let (master_id, rid, rid_date) = match data.override_of {
+        Some((master, Occurrence::Timed(at))) => (Some(master), Some(at), None),
+        Some((master, Occurrence::AllDay(date))) => (Some(master), None, Some(date)),
+        None => (None, None, None),
+    };
+    if let Some(master) = master_id {
+        // The unique occurrence index also covers soft-deleted rows.
+        sqlx::query(
+            "DELETE FROM tasks
+             WHERE master_task_id = $1 AND deleted_at IS NOT NULL
+               AND recurrence_id IS NOT DISTINCT FROM $2
+               AND recurrence_id_date IS NOT DISTINCT FROM $3",
+        )
+        .bind(master)
+        .bind(rid)
+        .bind(rid_date)
+        .execute(&mut *tx)
+        .await?;
+    }
     let task = sqlx::query_as::<_, TaskRow>(
         "INSERT INTO tasks (
             id, calendar_id, uid, href,
@@ -137,14 +158,16 @@ pub async fn create_task(
             rrule, rdate, exdate,
             summary, description_html, description_text, url, location,
             status, percent_complete, priority, class, categories, parent_uid, sort_order,
-            extra_props, organizer_user_id, organizer_email, organizer_name, created_by
+            extra_props, organizer_user_id, organizer_email, organizer_name, created_by,
+            master_task_id, recurrence_id, recurrence_id_date
          ) VALUES (
             $1, $2, $3, $4,
             $5, $6, $7, $8, $9, $10, $11, $12,
             $13, $14, $15,
             $16, $17, $18, $19, $20,
             $21, $22, $23, $24, $25, $26, $27,
-            $28, $29, $30, $31, $32
+            $28, $29, $30, $31, $32,
+            $33, $34, $35
          )
          RETURNING *",
     )
@@ -180,6 +203,9 @@ pub async fn create_task(
     .bind(&data.organizer_email)
     .bind(&data.organizer_name)
     .bind(created_by)
+    .bind(master_id)
+    .bind(rid)
+    .bind(rid_date)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| match e {
@@ -196,9 +222,21 @@ pub async fn create_task(
         .bind(&etag)
         .execute(&mut *tx)
         .await?;
-    super::record_change(&mut tx, calendar_id, task.id, "task", "created").await?;
+    // Records an override as a change of its master (D3).
+    append_task_change(&mut tx, calendar_id, task.id, "created").await?;
     tx.commit().await?;
     Ok((task, etag))
+}
+
+/// Removes one override. A hard delete, and no cascade: an override shares its
+/// master's UID, so `delete_task` would take the series' subtasks with it. The
+/// caller records the master's change.
+pub async fn delete_override(pool: &PgPool, override_id: Uuid) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM tasks WHERE id = $1 AND master_task_id IS NOT NULL")
+        .bind(override_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 async fn write_task_attendees(
@@ -532,6 +570,8 @@ pub struct TaskPatch {
     pub attendees: Option<Vec<NewAttendee>>,
     /// Some(_) replaces the alarm set entirely; None leaves it untouched.
     pub alarms: Option<Vec<NewAlarm>>,
+    /// Some replaces (RRULE, RDATE, EXDATE) together; None leaves them.
+    pub recurrence: Option<(Option<String>, serde_json::Value, serde_json::Value)>,
 }
 
 /// Updates a task guarded by its ETag. Patching an override refreshes the
@@ -587,6 +627,13 @@ pub async fn update_task(
     {
         reject_parent_cycle(&mut tx, current.calendar_id, &current.uid, parent).await?;
     }
+    let (rrule, rdate, exdate) = patch.recurrence.clone().unwrap_or_else(|| {
+        (
+            current.rrule.clone(),
+            current.rdate.clone(),
+            current.exdate.clone(),
+        )
+    });
     let task = sqlx::query_as::<_, TaskRow>(
         "UPDATE tasks SET
             summary = COALESCE($2, summary),
@@ -605,6 +652,7 @@ pub async fn update_task(
             categories = COALESCE($18, categories),
             parent_uid = $19,
             sort_order = COALESCE($20, sort_order),
+            rrule = $21, rdate = $22, exdate = $23,
             sequence = sequence + 1,
             updated_at = now()
          WHERE id = $1
@@ -630,6 +678,9 @@ pub async fn update_task(
     .bind(&patch.categories)
     .bind(&parent_uid)
     .bind(patch.sort_order)
+    .bind(rrule)
+    .bind(rdate)
+    .bind(exdate)
     .fetch_one(&mut *tx)
     .await?;
     if let Some(attendees) = &patch.attendees {

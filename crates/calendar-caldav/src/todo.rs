@@ -296,11 +296,12 @@ pub(crate) fn new_task_data(parsed: &ParsedTodo) -> Result<NewTaskData, IcsError
         organizer_user_id: None,
         organizer_email: parsed.organizer_email.clone(),
         organizer_name: parsed.organizer_name.clone(),
+        override_of: None,
     })
 }
 
 /// Parsed VTODO → full-replace patch for an existing task. Fields the patch
-/// model cannot express (extra_props, rdate/exdate, RRULE, COMPLETED) are
+/// model cannot express (extra_props, COMPLETED) are
 /// left untouched by the db layer — see the WriteFile::flush note.
 pub(crate) fn task_patch(parsed: &ParsedTodo) -> Result<TaskPatch, IcsError> {
     Ok(TaskPatch {
@@ -325,6 +326,11 @@ pub(crate) fn task_patch(parsed: &ParsedTodo) -> Result<TaskPatch, IcsError> {
         sort_order: parsed.sort_order,
         attendees: Some(parsed.attendees.iter().map(attendee).collect()),
         alarms: Some(parsed.alarms.iter().map(alarm_data).collect()),
+        recurrence: Some((
+            parsed.rrule.clone(),
+            points_json(&parsed.rdate),
+            points_json(&parsed.exdate),
+        )),
     })
 }
 

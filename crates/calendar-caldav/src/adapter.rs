@@ -1362,7 +1362,7 @@ impl WriteFile {
                     return Err(FsError::Forbidden);
                 }
                 // A PUT replaces the resource. ponytail: TaskPatch cannot
-                // carry rrule/rdate/exdate/extra_props/COMPLETED, so those
+                // carry extra_props/COMPLETED, so those
                 // keep their stored values on update (and optional properties
                 // absent from the PUT are not cleared); a db-level
                 // put_task_series replaces this call when the data layer
@@ -1424,37 +1424,42 @@ impl WriteFile {
             .await
             .map_err(fs_err)?;
         for parsed in overrides {
-            let patch = crate::todo::task_patch(parsed).map_err(|_| FsError::Forbidden)?;
-            match existing.iter().find(|o| {
+            if let Some(row) = existing.iter().find(|o| {
                 o.recurrence_id == parsed.recurrence_id
                     && o.recurrence_id_date == parsed.recurrence_id_date
             }) {
-                Some(row) => {
-                    db::tasks::update_task(&self.pool, row.id, None, &patch)
-                        .await
-                        .map_err(put_err)?;
-                }
-                None if parsed.status.as_deref() == Some("COMPLETED") => {
-                    // D8 recurring completion on the wire: write through the
-                    // completion path, which creates the override.
-                    let occurrence = match (parsed.recurrence_id, parsed.recurrence_id_date) {
-                        (Some(at), _) => db::tasks::Occurrence::Timed(at),
-                        (None, Some(date)) => db::tasks::Occurrence::AllDay(date),
-                        (None, None) => continue,
-                    };
-                    db::tasks::complete_task(&self.pool, master_id, Some(occurrence), self.user.id)
-                        .await
-                        .map_err(put_err)?;
-                }
-                None => {
-                    // ponytail: NewTaskData has no master_task_id, so the db
-                    // layer cannot insert arbitrary overrides yet; non-completed
-                    // ones are dropped until it can.
-                    tracing::warn!(
-                        "CalDAV PUT task override could not be stored (no existing override row)"
-                    );
-                }
+                let mut patch = crate::todo::task_patch(parsed).map_err(|_| FsError::Forbidden)?;
+                patch.recurrence = None; // overrides do not recur
+                db::tasks::update_task(&self.pool, row.id, None, &patch)
+                    .await
+                    .map_err(put_err)?;
+                continue;
             }
+            let occurrence = match (parsed.recurrence_id, parsed.recurrence_id_date) {
+                (Some(at), _) => db::tasks::Occurrence::Timed(at),
+                (None, Some(date)) => db::tasks::Occurrence::AllDay(date),
+                (None, None) => continue,
+            };
+            let mut data = crate::todo::new_task_data(parsed).map_err(|_| FsError::Forbidden)?;
+            data.override_of = Some((master_id, occurrence));
+            (data.rrule, data.rdate, data.exdate) = (None, None, None);
+            if data.status.as_deref() == Some("COMPLETED") {
+                data.completed_at.get_or_insert_with(chrono::Utc::now);
+            }
+            let attendees: Vec<db::NewAttendee> =
+                parsed.attendees.iter().map(crate::todo::attendee).collect();
+            let alarms: Vec<db::alarms::NewAlarm> =
+                parsed.alarms.iter().map(crate::todo::alarm_data).collect();
+            db::tasks::create_task(
+                &self.pool,
+                self.calendar.id,
+                self.user.id,
+                &attendees,
+                &alarms,
+                &data,
+            )
+            .await
+            .map_err(put_err)?;
         }
         // Overrides removed from the PUT disappear (resource-is-a-series).
         for row in existing.iter().filter(|o| {
@@ -1462,7 +1467,7 @@ impl WriteFile {
                 p.recurrence_id == o.recurrence_id && p.recurrence_id_date == o.recurrence_id_date
             })
         }) {
-            db::tasks::delete_task(&self.pool, row.id, None)
+            db::tasks::delete_override(&self.pool, row.id)
                 .await
                 .map_err(put_err)?;
         }
