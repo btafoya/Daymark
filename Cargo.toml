@@ -15,7 +15,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "MIT"
-version = "1.2.1"
+version = "1.2.2"
 authors = ["Calendar Server Contributors"]
 
 [workspace.dependencies]
