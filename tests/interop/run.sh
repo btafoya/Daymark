@@ -83,6 +83,10 @@ CAL=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
   -H 'content-type: application/json' -X POST "$BASE/api/calendars" \
   -d '{"slug":"work","name":"Work"}' | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
 [ -n "$CAL" ] || fail "calendar create"
+# 403, not 401: the web UI treats 401 as signed out.
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$DATA/alice.jar" -H "X-CSRF-Token: stale" \
+  -H 'content-type: application/json' -X POST "$BASE/api/calendars" -d '{"slug":"x","name":"X"}')
+[ "$CODE" = 403 ] || fail "expected 403 for stale CSRF token, got $CODE"
 
 step "Calendar create rejects a non-slug name with a clear 400 (web UI must slugify before posting)"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \

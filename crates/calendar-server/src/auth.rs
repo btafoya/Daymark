@@ -82,6 +82,8 @@ pub(crate) enum AuthExtractError {
     Unauthorized,
     #[error("token scope does not permit this operation")]
     Forbidden,
+    #[error("invalid CSRF token; sign out and sign in again")]
+    Csrf,
     #[error(transparent)]
     Db(#[from] db::DbError),
 }
@@ -90,7 +92,7 @@ impl IntoResponse for AuthExtractError {
     fn into_response(self) -> axum::response::Response {
         let status = match self {
             AuthExtractError::Unauthorized => StatusCode::UNAUTHORIZED,
-            AuthExtractError::Forbidden => StatusCode::FORBIDDEN,
+            AuthExtractError::Forbidden | AuthExtractError::Csrf => StatusCode::FORBIDDEN,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(serde_json::json!({"error": self.to_string()}))).into_response()
@@ -181,7 +183,7 @@ pub(crate) fn require_csrf(auth: &Auth, headers: &HeaderMap) -> Result<(), AuthE
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         if !constant_time_eq(supplied.as_bytes(), session.csrf_token.as_bytes()) {
-            return Err(AuthExtractError::Unauthorized);
+            return Err(AuthExtractError::Csrf);
         }
     }
     Ok(())

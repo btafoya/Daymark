@@ -12,7 +12,6 @@
   var state = {
     calendars: [],
     currentCalendar: null,
-    csrf: sessionStorage.getItem('csrf') || '',
     eventCache: {},
     editingEventId: null,
     editingEtag: null,
@@ -46,7 +45,8 @@
   // Misses calls fired without a focused button (rare here); add an explicit
   // $btn param if that starts mattering.
   function api(method, url, data, extraHeaders) {
-    var headers = method !== 'GET' ? { 'X-CSRF-Token': state.csrf } : {};
+    // Read per request: the cookie is shared across tabs, so the token must be too.
+    var headers = method !== 'GET' ? { 'X-CSRF-Token': localStorage.getItem('csrf') || '' } : {};
     if (extraHeaders) { $.extend(headers, extraHeaders); }
     var $btn = method !== 'GET' ? $(document.activeElement).filter('button, input[type="submit"]') : $();
     $btn.prop('disabled', true);

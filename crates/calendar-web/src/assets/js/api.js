@@ -11,7 +11,7 @@ function api(method, url, data, opts) {
     url: url,
     data: data ? JSON.stringify(data) : null,
     contentType: 'application/json',
-    headers: method !== 'GET' ? { 'X-CSRF-Token': sessionStorage.getItem('csrf') || '' } : {},
+    headers: method !== 'GET' ? { 'X-CSRF-Token': localStorage.getItem('csrf') || '' } : {},
   }).always(function () {
     $btn.prop('disabled', false);
   }).fail(function (xhr) {

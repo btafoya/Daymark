@@ -368,7 +368,7 @@ $(function () {
         });
       });
     }).done(function (resp) {
-      sessionStorage.setItem('csrf', resp.csrf_token);
+      localStorage.setItem('csrf', resp.csrf_token);
       window.location.href = '/';
     }).fail(function (err) {
       loginError(err && err.responseJSON && err.responseJSON.error
@@ -390,7 +390,7 @@ $(function () {
       }),
     })
       .done(function (resp) {
-        sessionStorage.setItem('csrf', resp.csrf_token);
+        localStorage.setItem('csrf', resp.csrf_token);
         window.location.href = '/';
       })
       .fail(function (xhr) {

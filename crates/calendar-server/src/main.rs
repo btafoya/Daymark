@@ -225,6 +225,8 @@ pub(crate) enum AppError {
     NotFound,
     #[error("forbidden")]
     Forbidden,
+    #[error("invalid CSRF token")]
+    Csrf,
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("internal error: {0}")]
@@ -250,6 +252,10 @@ impl IntoResponse for AppError {
             AppError::Unauthorized => (axum::http::StatusCode::UNAUTHORIZED, "unauthorized".into()),
             AppError::NotFound => (axum::http::StatusCode::NOT_FOUND, "not found".into()),
             AppError::Forbidden => (axum::http::StatusCode::FORBIDDEN, "forbidden".into()),
+            AppError::Csrf => (
+                axum::http::StatusCode::FORBIDDEN,
+                auth::AuthExtractError::Csrf.to_string(),
+            ),
             AppError::Conflict(msg) => (axum::http::StatusCode::CONFLICT, msg.clone()),
             AppError::Internal(msg) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
         };
@@ -271,6 +277,7 @@ impl From<auth::AuthExtractError> for AppError {
     fn from(e: auth::AuthExtractError) -> Self {
         match e {
             auth::AuthExtractError::Unauthorized => AppError::Unauthorized,
+            auth::AuthExtractError::Csrf => AppError::Csrf,
             other => AppError::Internal(other.to_string()),
         }
     }
