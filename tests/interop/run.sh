@@ -845,6 +845,22 @@ curl -s -u "$AUTH" "$BASE/calendars/alice/todo/$UUIDT.ics" | grep -q "BEGIN:VTOD
 curl -s -u "$AUTH" "$BASE/calendars/alice/todo/$UUIDT.ics" | grep -q "SUMMARY:Wired task" \
   || fail "VTODO summary round-trip"
 
+step "CalDAV: calendar-query with a VTODO filter returns tasks (time-range, prop-filter)"
+todo_query() { # inner XML of the VTODO comp-filter
+  curl -s -u "$AUTH" -X REPORT "$BASE/calendars/alice/todo" -H 'content-type: application/xml' -H 'depth: 1' \
+    --data-binary "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/><C:calendar-data/></D:prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter name=\"VTODO\">$1</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>"
+}
+Q=$(todo_query "")
+echo "$Q" | grep -q "Wired task" || fail "VTODO query misses CalDAV task"
+echo "$Q" | grep -q "Interoperability task" || fail "VTODO query misses API task"
+# RFC 4791 9.9, DUE only: start < DUE <= end (a DATE due is its midnight).
+Q=$(todo_query '<C:time-range start="20261001T180000Z" end="20261003T000000Z"/>')
+echo "$Q" | grep -q "Wired task" || fail "VTODO time-range misses task due in window"
+echo "$Q" | grep -q "Interoperability task" && fail "VTODO time-range returned task outside window"
+Q=$(todo_query '<C:prop-filter name="SUMMARY"><C:text-match>wired</C:text-match></C:prop-filter>')
+echo "$Q" | grep -q "Wired task" || fail "VTODO text-match misses"
+echo "$Q" | grep -q "Interoperability task" && fail "VTODO text-match did not filter"
+
 step "VTODO PUT still rejected with the CalDAV body on a VEVENT-only calendar"
 CODE=$(curl -sS -u "$AUTH" -X PUT "$BASE/calendars/alice/work/$UUIDT.ics" -H 'content-type: text/calendar' \
   --data-binary @"$DATA/task.ics" -o /dev/null -w '%{http_code}' 2>&1)

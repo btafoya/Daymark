@@ -1139,9 +1139,8 @@ fn json_to_points(value: &serde_json::Value) -> Vec<calendar_core::DateOrDateTim
 
 // ============ calendar-query REPORT (RFC 4791 section 9.5) ============
 //
-// VEVENT-shaped only (ADR-015 section 5): a comp-filter for VTODO/VJOURNAL
-// matches nothing here. Extending the filter to tasks and journals arrives
-// with the per-kind query push-down.
+// VEVENT and VTODO; a comp-filter for VJOURNAL matches nothing here
+// (ADR-015 section 5: arrives with the per-kind query push-down).
 
 #[derive(Debug, Clone, Default)]
 struct TextMatch {
@@ -1165,16 +1164,24 @@ struct PropFilter {
 struct QueryFilter {
     time_range: Option<(DateTime<Utc>, DateTime<Utc>)>,
     prop_filters: Vec<PropFilter>,
-    /// The comp-filters exclude VEVENT (other component, or VEVENT with
-    /// is-not-defined): no stored event can match.
+    /// The comp-filters name no supported component (or one with
+    /// is-not-defined): nothing can match.
     none: bool,
+    /// The query targets VTODO rather than VEVENT.
+    todo: bool,
 }
 
 impl QueryFilter {
     fn matches_row(&self, row: &db::EventRow) -> bool {
         self.prop_filters
             .iter()
-            .all(|f| prop_filter_matches(row, f))
+            .all(|f| prop_filter_matches(f, prop_value(row, &f.name)))
+    }
+
+    fn matches_task(&self, task: &db::tasks::TaskRow) -> bool {
+        self.prop_filters
+            .iter()
+            .all(|f| prop_filter_matches(f, task_prop_value(task, &f.name)))
     }
 }
 
@@ -1201,12 +1208,17 @@ fn parse_calendar_query(root: &xmltree::Element) -> (QueryFilter, Vec<String>) {
         .filter_map(|n| n.as_element())
         .filter(|c| c.name == "comp-filter")
         .collect();
-    let Some(vevent) = comps
-        .iter()
-        .copied()
-        .find(|c| c.attributes.get("name").map(String::as_str) == Some("VEVENT"))
-    else {
-        filter.none = true; // e.g. a VTODO query: nothing stored matches
+    let named = |name: &str| {
+        comps
+            .iter()
+            .copied()
+            .find(|c| c.attributes.get("name").map(String::as_str) == Some(name))
+    };
+    let Some(vevent) = named("VEVENT").or_else(|| {
+        filter.todo = named("VTODO").is_some();
+        named("VTODO")
+    }) else {
+        filter.none = true; // e.g. a VJOURNAL query: nothing here matches
         return (filter, props);
     };
     if vevent
@@ -1287,11 +1299,125 @@ fn prop_value(row: &db::EventRow, name: &str) -> Option<String> {
     value.filter(|s| !s.is_empty())
 }
 
-fn prop_filter_matches(row: &db::EventRow, f: &PropFilter) -> bool {
-    if f.defined == Some(false) {
-        return prop_value(row, &f.name).is_none();
+fn task_prop_value(task: &db::tasks::TaskRow, name: &str) -> Option<String> {
+    let value = match name {
+        "SUMMARY" => Some(task.summary.clone()),
+        "DESCRIPTION" => task
+            .description_text
+            .clone()
+            .or_else(|| task.description_html.clone()),
+        "STATUS" => task.status.clone(),
+        "CLASS" => task.class.clone(),
+        "UID" => Some(task.uid.clone()),
+        "URL" => task.url.clone(),
+        "LOCATION" => task.location.clone(),
+        "PRIORITY" => task.priority.map(|p| p.to_string()),
+        "COMPLETED" => task.completed_at.map(|t| t.to_rfc3339()),
+        "CATEGORIES" => (!task.categories.is_empty()).then(|| task.categories.join(",")),
+        _ => None,
+    };
+    value.filter(|s| !s.is_empty())
+}
+
+fn midnight(day: chrono::NaiveDate) -> DateTime<Utc> {
+    Utc.from_utc_datetime(&day.and_time(chrono::NaiveTime::MIN))
+}
+
+/// RFC 4791 section 9.9 VTODO time-range table. A task with none of DTSTART,
+/// DUE or COMPLETED overlaps every window.
+fn task_overlaps(task: &db::tasks::TaskRow, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+    let start = task.starts_at.or(task.start_date.map(midnight));
+    let due = task.due_at.or(task.due_date.map(midnight));
+    let duration = task.duration.as_ref().map(|d| {
+        chrono::Duration::days(d.days.into()) + chrono::Duration::microseconds(d.microseconds)
+    });
+    match (start, due, duration) {
+        (Some(s), _, Some(d)) => from <= s + d && (to > s || to >= s + d),
+        (Some(s), Some(due), None) => (from < due || from <= s) && (to > s || to >= due),
+        (Some(s), None, None) => from <= s && to > s,
+        (None, Some(due), _) => from < due && to >= due,
+        (None, None, _) => task.completed_at.is_none_or(|c| from <= c && to >= c),
     }
-    let value = prop_value(row, &f.name);
+}
+
+/// Whether a task series (master plus RECURRENCE-ID overrides) matches.
+fn task_matches(
+    master: &db::tasks::TaskRow,
+    overrides: &[db::tasks::TaskRow],
+    resolver: &calendar_core::recurrence::TzResolver,
+    filter: &QueryFilter,
+) -> bool {
+    let Some((from, to)) = filter.time_range else {
+        return filter.matches_task(master) || overrides.iter().any(|o| filter.matches_task(o));
+    };
+    if overrides
+        .iter()
+        .any(|o| task_overlaps(o, from, to) && filter.matches_task(o))
+    {
+        return true;
+    }
+    if !filter.matches_task(master) {
+        return false;
+    }
+    // The recurrence anchor is DTSTART, or DUE for a task without one.
+    let anchor = match (
+        master.starts_at.or(master.due_at),
+        master.start_date.or(master.due_date),
+    ) {
+        (Some(at), _) => calendar_core::DateOrDateTime::Timed(at),
+        (None, Some(day)) => calendar_core::DateOrDateTime::AllDay(day),
+        (None, None) => return task_overlaps(master, from, to),
+    };
+    let Some(rrule) = master.rrule.as_deref() else {
+        return task_overlaps(master, from, to);
+    };
+    // Occurrences starting before the window can still reach into it.
+    let first = master.starts_at.or(master.start_date.map(midnight));
+    let last = master.due_at.or(master.due_date.map(midnight));
+    let span = match (first, last) {
+        (Some(s), Some(d)) => (d - s).max(chrono::Duration::zero()),
+        _ => chrono::Duration::zero(),
+    };
+    let Ok(points) = calendar_core::recurrence::expand_occurrences(
+        anchor,
+        master.tzid.as_deref(),
+        Some(resolver),
+        Some(rrule),
+        &json_to_points(&master.rdate),
+        &json_to_points(&master.exdate),
+        from - span - chrono::Duration::days(1),
+        to + chrono::Duration::seconds(1),
+    ) else {
+        return false;
+    };
+    let Ok(tz) = calendar_core::recurrence::resolve_tz(master.tzid.as_deref(), Some(resolver))
+    else {
+        return false;
+    };
+    points.into_iter().any(|point| {
+        let (at, wall) = match point {
+            calendar_core::DateOrDateTime::Timed(at) => (at, tz.to_local(at)),
+            calendar_core::DateOrDateTime::AllDay(day) => {
+                (midnight(day), day.and_time(chrono::NaiveTime::MIN))
+            }
+        };
+        let overridden = overrides
+            .iter()
+            .any(|o| o.recurrence_id == Some(wall) || o.recurrence_id_date == Some(wall.date()));
+        // An occurrence is a due instant when the task has no DTSTART.
+        let hit = if first.is_some() {
+            at < to && (at + span > from || at >= from)
+        } else {
+            from < at && to >= at
+        };
+        !overridden && hit
+    })
+}
+
+fn prop_filter_matches(f: &PropFilter, value: Option<String>) -> bool {
+    if f.defined == Some(false) {
+        return value.is_none();
+    }
     match &f.text {
         // text-match on an undefined property never matches, negated or not.
         Some(tm) => match value {
@@ -1376,6 +1502,33 @@ async fn calendar_query_report(
     let root = crate::xml::parse(body).unwrap_or_else(|| xmltree::Element::new("calendar-query"));
     let (filter, props) = parse_calendar_query(&root);
     let share = creds.share_calendar_id.is_some();
+    let want_etag = props.is_empty() || props.iter().any(|p| p == "getetag");
+    let want_data = props.iter().any(|p| p == "calendar-data");
+    let resolver = calendar_zone_resolver(pool, calendar.id).await;
+    let mut out = String::from(concat!(
+        r#"<?xml version="1.0" encoding="utf-8"?>"#,
+        r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
+    ));
+    if filter.todo && !filter.none {
+        // ponytail: one overrides query per task; batch it if task lists grow large.
+        for task in db::tasks::list_tasks(pool, calendar.id, &Default::default()).await? {
+            if share && task.class.as_deref() != Some("PUBLIC") {
+                continue;
+            }
+            let overrides = db::tasks::list_overrides(pool, task.id).await?;
+            if !task_matches(&task, &overrides, &resolver, &filter) {
+                continue;
+            }
+            let data = if want_data {
+                Some(task_series_ics(pool, &task, share).await)
+            } else {
+                None
+            };
+            let etag = want_etag.then_some(task.etag.as_str());
+            push_query_response(&mut out, path, &task.resource_name(), etag, data);
+        }
+        return Ok(query_multistatus(out));
+    }
     let rows: Vec<db::EventRow> = match filter.time_range {
         Some((from, to)) => db::list_events_in_range(pool, calendar.id, from, to).await?,
         None => sqlx::query_as::<_, db::EventRow>(
@@ -1400,16 +1553,9 @@ async fn calendar_query_report(
         .into_iter()
         .filter(|ex| !share || ex.class.as_deref() == Some("PUBLIC"))
         .collect();
-    let want_etag = props.is_empty() || props.iter().any(|p| p == "getetag");
-    let want_data = props.iter().any(|p| p == "calendar-data");
-    let resolver = calendar_zone_resolver(pool, calendar.id).await;
     let vtimezones = db::timezones::list_for_calendar(pool, calendar.id)
         .await
         .unwrap_or_default();
-    let mut out = String::from(concat!(
-        r#"<?xml version="1.0" encoding="utf-8"?>"#,
-        r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
-    ));
     for id in matching_resources(&rows, &exceptions, &resolver, &filter) {
         let Some(row) = rows.iter().find(|r| r.id == id) else {
             continue;
@@ -1418,31 +1564,51 @@ async fn calendar_query_report(
             .href
             .clone()
             .unwrap_or_else(|| format!("{}.ics", row.id));
-        out.push_str("<D:response><D:href>");
-        out.push_str(&xml_escape(&format!(
-            "{}/{}",
-            path.trim_end_matches('/'),
-            percent_encode_path(&href)
-        )));
-        out.push_str("</D:href><D:propstat><D:prop>");
-        if want_etag {
-            out.push_str(&format!("<D:getetag>{}</D:getetag>", xml_escape(&row.etag)));
-        }
-        if want_data {
-            out.push_str(&format!(
-                "<C:calendar-data>{}</C:calendar-data>",
-                xml_escape(&resource_ics(pool, row, share, &vtimezones).await)
-            ));
-        }
-        out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+        let data = if want_data {
+            Some(resource_ics(pool, row, share, &vtimezones).await)
+        } else {
+            None
+        };
+        let etag = want_etag.then_some(row.etag.as_str());
+        push_query_response(&mut out, path, &href, etag, data);
     }
+    Ok(query_multistatus(out))
+}
+
+fn push_query_response(
+    out: &mut String,
+    path: &str,
+    href: &str,
+    etag: Option<&str>,
+    data: Option<String>,
+) {
+    out.push_str("<D:response><D:href>");
+    out.push_str(&xml_escape(&format!(
+        "{}/{}",
+        path.trim_end_matches('/'),
+        percent_encode_path(href)
+    )));
+    out.push_str("</D:href><D:propstat><D:prop>");
+    if let Some(etag) = etag {
+        out.push_str(&format!("<D:getetag>{}</D:getetag>", xml_escape(etag)));
+    }
+    if let Some(data) = data {
+        out.push_str(&format!(
+            "<C:calendar-data>{}</C:calendar-data>",
+            xml_escape(&data)
+        ));
+    }
+    out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
+}
+
+fn query_multistatus(mut out: String) -> axum::response::Response {
     out.push_str("</D:multistatus>");
-    Ok((
+    (
         StatusCode::MULTI_STATUS,
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
         out,
     )
-        .into_response())
+        .into_response()
 }
 
 fn xml_escape(text: &str) -> String {
