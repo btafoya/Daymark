@@ -275,6 +275,9 @@
       onDelete: function (appointment) {
         beginDelete(seriesEvent(appointment));
       },
+      onDuplicate: function (appointment) {
+        beginDuplicate(seriesEvent(appointment));
+      },
       formatter: { window: formatEventWindow },
     });
     startAmPmObserver();
@@ -979,6 +982,7 @@
     $('#event-modal-title').text(
       mode === 'occurrence' ? 'Edit this occurrence'
         : mode === 'split' ? 'Edit from here on'
+        : mode === 'duplicate' ? 'Duplicate event'
         : 'Event');
     $('#ev-delete').prop('hidden', mode !== 'edit');
     $('#ev-attachments-section').prop('hidden', mode !== 'edit');
@@ -991,16 +995,19 @@
     pickedPlace = null;
     hidePlaceMenu();
     if (mode !== 'create') {
-      state.editingEventId = payload.id;
+      // No id on a duplicate: saveEvent then POSTs a new event.
+      state.editingEventId = mode === 'duplicate' ? null : payload.id;
       state.editingEtag = mode === 'edit' ? payload.etag : null;
       // 'occurrence' saves an exception — it never sends a rule; 'split'
       // prefills the master's rule so the continuation can carry a change.
       state.editingRruleUnknown = !applyRruleToForm(
-        mode === 'occurrence' ? null : payload.rrule);
+        mode === 'occurrence' || mode === 'duplicate' ? null : payload.rrule);
       state.editingOccurrence = mode === 'edit' ? null : (payload._occ || null);
       $('#ev-title').val(payload.summary || '');
       // The occurrence's own slot (the clicked day), not the series DTSTART.
-      var slot = mode === 'edit' ? null : occurrenceSlot(payload, payload._occ);
+      // A duplicate of a non-series event (or exception row) keeps its own times.
+      var slot = mode === 'edit' || (mode === 'duplicate' && !(payload.rrule && payload._occ))
+        ? null : occurrenceSlot(payload, payload._occ);
       var tz = payload.tzid || null;
       setTimeControls('start', slot
         ? isoToLocalInput(slot.start, tz)
@@ -1249,6 +1256,16 @@
     // Fetch the full event first. Silent failure (stale pill): open the
     // editor with what the grid had.
     $.getJSON('/api/events/' + ev.id).then(function (full) { go(full); }, function () { go(null); });
+  }
+
+  // Copies the clicked occurrence only, never the series rule.
+  function beginDuplicate(ev) {
+    if (!ev || (state.currentCalendar && state.currentCalendar.readOnly)) { return; }
+    var open = function (full) {
+      openEventModal('duplicate', $.extend({}, full || ev, { _occ: ev._occ }));
+    };
+    // Same as beginEdit: the grid feed omits attendees.
+    $.getJSON('/api/events/' + ev.id).then(open, function () { open(null); });
   }
 
   function beginDelete(ev) {
