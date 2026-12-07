@@ -10,7 +10,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Pinned: the smoke test uses the runner's PostgreSQL 16 binaries.
+    runs-on: ubuntu-24.04
     # One musl build inside Docker produces both release artifacts: the
     # tarball binary (exported via the `binary` stage) and the OCI image
     # (pushed below, reusing the same buildx layer cache).
