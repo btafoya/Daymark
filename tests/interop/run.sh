@@ -565,7 +565,7 @@ SHARED_DAV=$(as dana GET /api/calendars | head -n1 | python3 -c "import json,sys
 print([c['dav_slug'] for c in json.load(sys.stdin) if c['id']=='$CAL'][0])")
 [ "$SHARED_DAV" != work ] || fail "shared calendar needs its own DAV name"
 # App passwords are admin-only, so make dana one for the DAV check.
-/usr/lib/postgresql/16/bin/psql -q "$TEST_DB_URL" -c "UPDATE users SET is_admin = true WHERE username = 'dana'"
+psql -q "$TEST_DB_URL" -c "UPDATE users SET is_admin = true WHERE username = 'dana'"
 CAROL_APPW=$(as dana POST /api/auth/app-passwords '{"name":"dav"}' | field "['password']")
 dav_name() { curl -s -u "dana:$CAROL_APPW" -X PROPFIND -H 'Depth: 0' "$BASE/calendars/dana/$1/"; }
 dav_name work | grep -q "Carol Work" || fail "own calendar hidden by a shared one"
