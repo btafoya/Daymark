@@ -331,6 +331,30 @@ assert match, 'imported event not found via API'
 assert match['location']['display_name'] == 'Imported Venue'
 " || fail "API did not surface the location parsed from CalDAV PUT"
 
+step "CalDAV PUT keeps location details while the LOCATION text is unchanged"
+PLACE_ID=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
+  -H 'content-type: application/json' -X POST "$BASE/api/calendars/$CAL/events" \
+  -d '{"summary":"Picked place","starts_at":"2026-09-18T10:00:00Z","ends_at":"2026-09-18T11:00:00Z",
+       "location":{"display_name":"Union Station, Denver","formatted_address":"1701 Wynkoop St","latitude":39.75,"longitude":-105.0,"provider_place_id":"p1"}}' \
+  | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
+place_url="$BASE/calendars/alice/work/$PLACE_ID.ics"
+place_location() { curl -s -b "$DATA/alice.jar" "$BASE/api/events/$PLACE_ID" | python3 -c "import json,sys;print(json.dumps(json.load(sys.stdin)['location']))"; }
+curl -s -u "$AUTH" "$place_url" | sed 's/Picked place/Renamed place/' > "$DATA/place.ics"
+curl -s -u "$AUTH" -X PUT "$place_url" -H 'content-type: text/calendar' --data-binary @"$DATA/place.ics" -o /dev/null
+place_location | python3 -c "
+import json,sys
+l = json.load(sys.stdin)
+assert l['display_name'] == 'Union Station, Denver', l
+assert l['formatted_address'] == '1701 Wynkoop St' and l['latitude'] == 39.75 and l['provider_place_id'] == 'p1', l
+" || fail "unchanged LOCATION lost its details"
+sed -i 's/^LOCATION:.*/LOCATION:Somewhere else\r/' "$DATA/place.ics"
+curl -s -u "$AUTH" -X PUT "$place_url" -H 'content-type: text/calendar' --data-binary @"$DATA/place.ics" -o /dev/null
+place_location | python3 -c "
+import json,sys
+l = json.load(sys.stdin)
+assert l['display_name'] == 'Somewhere else' and not l.get('latitude') and not l.get('formatted_address'), l
+" || fail "changed LOCATION kept stale details"
+
 step "Calendar multiget REPORT returns calendar-data"
 curl -s -u "$AUTH" -X REPORT "$BASE/calendars/alice/work/" -H 'content-type: application/xml' \
   --data-binary "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop><D:href>/calendars/alice/work/$UUID.ics</D:href></C:calendar-multiget>" \

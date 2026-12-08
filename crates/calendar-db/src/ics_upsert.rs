@@ -74,15 +74,41 @@ pub struct IcsAttendee {
     pub rsvp: Option<bool>,
 }
 
-/// Resolves a parsed LOCATION property to a location row id: creates a new
-/// row (locations are append-only, matching the web UI's write path) when
-/// text is present, or None when the resource carries no LOCATION.
+/// Resolves a parsed LOCATION property to a location row id, or None when the
+/// resource carries no LOCATION. LOCATION is only text, so while it still reads
+/// as the stored location does (the export's rule), that row and its address,
+/// coordinates and place id are kept; otherwise a new row is created
+/// (locations are append-only, matching the web UI's write path).
 async fn resolve_location(
     pool: &sqlx::PgPool,
-    location_text: &Option<String>,
+    calendar_id: Uuid,
+    data: &IcsEventUpsert,
 ) -> Result<Option<Uuid>, DbError> {
-    match location_text {
+    match &data.location_text {
         Some(text) if !text.is_empty() => {
+            // This occurrence's location first, then the series master's (a
+            // new override starts as a copy of it).
+            let kept: Option<Uuid> = sqlx::query_scalar(
+                "SELECT l.id FROM events e JOIN locations l ON l.id = e.location_id
+                 WHERE e.calendar_id = $1 AND e.uid = $2
+                   AND COALESCE(l.display_name, l.formatted_address) = $3
+                   AND ((e.recurrence_id IS NOT DISTINCT FROM $4
+                         AND e.recurrence_id_date IS NOT DISTINCT FROM $5)
+                        OR e.master_event_id IS NULL)
+                 ORDER BY (e.recurrence_id IS NOT DISTINCT FROM $4
+                           AND e.recurrence_id_date IS NOT DISTINCT FROM $5) DESC
+                 LIMIT 1",
+            )
+            .bind(calendar_id)
+            .bind(&data.uid)
+            .bind(text)
+            .bind(data.recurrence_id)
+            .bind(data.recurrence_id_date)
+            .fetch_optional(pool)
+            .await?;
+            if kept.is_some() {
+                return Ok(kept);
+            }
             let loc = super::create_location(
                 pool,
                 &NewLocation {
@@ -132,10 +158,10 @@ pub async fn put_series(
     zones: &[super::timezones::NewTimezone],
     precondition: &PutPrecondition,
 ) -> Result<(EventRow, bool), DbError> {
-    let master_location = resolve_location(pool, &master.location_text).await?;
+    let master_location = resolve_location(pool, calendar_id, master).await?;
     let mut override_locations = Vec::with_capacity(overrides.len());
     for o in overrides {
-        override_locations.push(resolve_location(pool, &o.location_text).await?);
+        override_locations.push(resolve_location(pool, calendar_id, o).await?);
     }
     // A canonical "{uuid}.ics" URL keeps id == URL uuid and needs no stored
     // href; any other filename is remembered as the client sent it.
