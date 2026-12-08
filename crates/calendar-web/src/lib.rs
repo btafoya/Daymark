@@ -479,7 +479,7 @@ const APP_PAGE_HEAD: &str = concat!(
         <span class="fw-semibold">Subscriptions</span>
       </div>
       <div class="input-group input-group-sm mb-2">
-        <input id="sub-token" class="form-control" placeholder="Share token">
+        <input id="sub-token" class="form-control" placeholder="Share link or token">
         <button id="sub-add-btn" class="btn btn-outline-primary" type="button">Add</button>
       </div>
       <ul id="sub-list" class="list-group list-group-flush small"><li class="list-group-item text-body-secondary">Loading…</li></ul>
@@ -814,6 +814,7 @@ const APP_PAGE_HEAD: &str = concat!(
     </div>
     <div class="modal-footer">
       <button type="button" class="btn btn-outline-danger me-auto" id="ev-delete" hidden>Delete</button>
+      <button type="button" class="btn btn-outline-secondary" id="ev-share" hidden>Share link</button>
       <button class="btn btn-secondary" type="button" data-bs-dismiss="modal">Cancel</button>
       <button class="btn btn-primary" type="submit">Save</button>
     </div>
@@ -825,8 +826,7 @@ const APP_PAGE_HEAD: &str = concat!(
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
     <div class="modal-body">
       <div class="row g-2 mb-3">
-        <div class="col position-relative"><input id="acl-user" class="form-control" placeholder="Search directory users…" autocomplete="off">
-          <div id="acl-user-results" class="list-group position-absolute w-100 shadow-sm" style="top:100%;left:0;right:0;z-index:1060" hidden></div></div>
+        <div class="col"><input id="acl-user" class="form-control" placeholder="Username or email" aria-label="Username or email" autocomplete="off"></div>
         <div class="col-auto"><select id="acl-cap" class="form-select">
           <option value="read_only">Read only</option><option value="read_write">Read / write</option><option value="owner">Owner</option><option value="free_busy">See free/busy only</option>
         </select></div>
@@ -834,8 +834,10 @@ const APP_PAGE_HEAD: &str = concat!(
       </div>
       <table class="table table-sm"><tbody id="acl-rows"></tbody></table>
       <hr>
-      <div class="d-flex gap-2">
-        <button id="share-create" class="btn btn-outline-primary btn-sm" type="button">Create public link</button>
+      <div class="d-flex flex-wrap gap-2 align-items-center">
+        <label for="share-expires" class="small mb-0">Expires (optional)</label>
+        <input type="date" id="share-expires" class="form-control form-control-sm w-auto">
+        <button id="share-create"class="btn btn-outline-primary btn-sm" type="button">Create public link</button>
         <button id="share-create-caldav" class="btn btn-outline-primary btn-sm" type="button">Create link + CalDAV</button>
       </div>
       <div id="share-out" class="mt-2"></div>
@@ -929,7 +931,7 @@ const APP_PAGE_HEAD: &str = concat!(
 <script src="/assets/js/journals.js?v=17"></script>
 <script src="/assets/js/rules.js?v=17"></script>
 <script src="/assets/js/categories.js?v=17"></script>
-<script src="/assets/js/app.js?v=20"></script>
+<script src="/assets/js/app.js?v=21"></script>
 </body></html>"#
 );
 

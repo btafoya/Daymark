@@ -302,7 +302,7 @@ fn validate_event_body(body: &EventBody) -> Result<(), AppError> {
 
 /// One expanded occurrence: the (possibly exception) event plus its slot.
 #[derive(serde::Serialize, utoipa::ToSchema)]
-struct OccurrenceView {
+pub(crate) struct OccurrenceView {
     event: EventView,
     occurrence: Option<OccurrencePoint>,
     is_exception: bool,
@@ -823,6 +823,7 @@ async fn list_occurrences(
         from,
         to,
         include.contains(&"cancelled"),
+        false,
     )
     .await?
     .into_iter()
@@ -1023,9 +1024,24 @@ async fn list_subscription_occurrences(
         db::sharing::subscribed_calendar_id(&pool, auth.user.id, subscription_id).await?;
     let from = query.from.unwrap_or(Utc::now() - Duration::days(30));
     let to = query.to.unwrap_or(Utc::now() + Duration::days(90));
-    let rows = db::list_public_events_in_range(&pool, calendar_id, from, to).await?;
-    let out = expand_occurrences_json(&pool, calendar_id, rows, from, to, false).await?;
+    let out = public_occurrences(&pool, calendar_id, None, from, to).await?;
     Ok(Json(out))
+}
+
+/// Occurrences an outsider may see: PUBLIC-class events and overrides only,
+/// optionally narrowed to one event (a single-event link).
+pub(crate) async fn public_occurrences(
+    pool: &PgPool,
+    calendar_id: Uuid,
+    event_id: Option<Uuid>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<OccurrenceView>, AppError> {
+    let mut rows = db::list_public_events_in_range(pool, calendar_id, from, to).await?;
+    if let Some(id) = event_id {
+        rows.retain(|r| r.id == id || r.master_event_id == Some(id));
+    }
+    expand_occurrences_json(pool, calendar_id, rows, from, to, false, true).await
 }
 
 /// Expanded occurrences with exceptions overlaid: each master occurrence
@@ -1037,6 +1053,7 @@ async fn expand_occurrences_json(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     show_cancelled: bool,
+    public_only: bool,
 ) -> Result<Vec<OccurrenceView>, AppError> {
     let registry = db::categories::registry_for_calendar(pool, calendar_id).await?;
     let master_ids: Vec<Uuid> = rows
@@ -1044,7 +1061,10 @@ async fn expand_occurrences_json(
         .filter(|r| r.master_event_id.is_none())
         .map(|r| r.id)
         .collect();
-    let exceptions = db::list_exceptions(pool, &master_ids).await?;
+    let mut exceptions = db::list_exceptions(pool, &master_ids).await?;
+    if public_only {
+        exceptions.retain(|e| matches!(e.class.as_deref(), None | Some("PUBLIC")));
+    }
     // Custom VTIMEZONEs stored for this calendar (ADR-012); tzdb wins.
     let resolver = db::timezones::load_for_calendar(pool, calendar_id)
         .await

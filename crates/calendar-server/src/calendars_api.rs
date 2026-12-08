@@ -66,6 +66,9 @@ struct CalendarView {
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
     my_capability: &'static str,
+    /// Set by the list endpoint: the caller's CalDAV collection name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dav_slug: Option<String>,
     /// True when fed from a remote ICS source (read-only, ics_sync job).
     read_only: bool,
     source_url: Option<String>,
@@ -88,6 +91,7 @@ fn calendar_view(
         created_at: calendar.created_at,
         updated_at: calendar.updated_at,
         my_capability: capability.as_db_str(),
+        dav_slug: None,
         read_only: calendar.source_url.is_some(),
         source_url: calendar.source_url.clone(),
         source_synced_at: calendar.source_synced_at,
@@ -97,8 +101,17 @@ fn calendar_view(
 #[derive(serde::Serialize, utoipa::ToSchema)]
 struct AclEntryView {
     user_id: Uuid,
+    username: String,
+    display_name: Option<String>,
     capability: &'static str,
     can_manage_acl: bool,
+}
+
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+struct AclGrantBody {
+    /// Exact username or email address.
+    user: String,
+    capability: String,
 }
 
 /// Validates an optional remote source URL: http(s) only. None = keep
@@ -245,9 +258,13 @@ async fn list_calendars(
 ) -> Result<impl IntoResponse, AppError> {
     let auth = resolve_auth(&pool, &headers).await?;
     let rows = db::list_calendars_for_user(&pool, auth.user.id).await?;
+    let own_tenant = db::find_personal_tenant(&pool, auth.user.id).await?;
     Ok(Json(
         rows.iter()
-            .map(|(cal, cap)| calendar_view(cal, *cap))
+            .map(|(cal, cap)| CalendarView {
+                dav_slug: Some(db::dav_slug(cal, own_tenant)),
+                ..calendar_view(cal, *cap)
+            })
             .collect::<Vec<_>>(),
     ))
 }
@@ -434,15 +451,77 @@ async fn get_calendar_acl(
     )
     .await?;
     let acl = db::list_calendar_acl(&pool, calendar_id).await?;
-    Ok(Json(
-        acl.iter()
-            .map(|(user, cap, manage)| AclEntryView {
-                user_id: *user,
-                capability: cap.as_db_str(),
-                can_manage_acl: *manage,
-            })
-            .collect::<Vec<_>>(),
-    ))
+    let mut out = Vec::with_capacity(acl.len());
+    for (user_id, capability, can_manage_acl) in acl {
+        let user = db::find_user_by_id(&pool, user_id).await?;
+        out.push(AclEntryView {
+            user_id,
+            username: user.username,
+            display_name: user.display_name,
+            capability: capability.as_db_str(),
+            can_manage_acl,
+        });
+    }
+    Ok(Json(out))
+}
+
+/// Adds one user, or changes their capability. Exact match only, so the
+/// endpoint cannot be used to browse accounts.
+#[utoipa::path(
+    post,
+    path = "/api/calendars/{id}/acl",
+    params(("id" = Uuid, Path, description = "calendar id")),
+    request_body = AclGrantBody,
+    responses(
+        (status = 200, description = "granted", body = crate::OkView),
+        (status = 400, description = "unknown user or capability, or no owner left"),
+    )
+)]
+async fn grant_calendar_acl(
+    State(AppState { pool, .. }): State<AppState>,
+    headers: HeaderMap,
+    Path(calendar_id): Path<Uuid>,
+    Json(body): Json<AclGrantBody>,
+) -> Result<impl IntoResponse, AppError> {
+    let auth = resolve_auth(&pool, &headers).await?;
+    require_csrf(&auth, &headers)?;
+    require_capability(
+        &pool,
+        calendar_id,
+        auth.user.id,
+        calendar_core::CalendarCapability::Owner,
+    )
+    .await?;
+    let name = body.user.trim();
+    let user = match db::find_user_by_username(&pool, name).await {
+        Err(db::DbError::NotFound) => db::find_user_by_email(&pool, name).await,
+        found => found,
+    };
+    let user = match user {
+        Ok(user) if user.disabled_at.is_none() => user,
+        Ok(_) | Err(db::DbError::NotFound) => {
+            return Err(AppError::bad_request("no user with that username or email"));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut entries: Vec<AclEntryBody> = db::list_calendar_acl(&pool, calendar_id)
+        .await?
+        .into_iter()
+        .filter(|(id, _, _)| *id != user.id)
+        .map(|(user_id, capability, can_manage_acl)| AclEntryBody {
+            user_id,
+            capability: capability.as_db_str().to_string(),
+            can_manage_acl,
+        })
+        .collect();
+    entries.push(AclEntryBody {
+        user_id: user.id,
+        capability: body.capability,
+        can_manage_acl: false,
+    });
+    let acl = parse_acl(&AclBody { entries })?;
+    db::replace_calendar_acl(&pool, calendar_id, &acl).await?;
+    Ok(Json(crate::OkView { ok: true }))
 }
 
 #[utoipa::path(
@@ -468,6 +547,12 @@ async fn put_calendar_acl(
     )
     .await?;
     let acl = parse_acl(&body)?;
+    for (user_id, _, _) in &acl {
+        match db::find_user_by_id(&pool, *user_id).await {
+            Err(db::DbError::NotFound) => return Err(AppError::bad_request("unknown user")),
+            found => found?,
+        };
+    }
     db::replace_calendar_acl(&pool, calendar_id, &acl).await?;
     Ok(Json(crate::OkView { ok: true }))
 }
@@ -483,6 +568,7 @@ async fn put_calendar_acl(
         delete_calendar,
         get_calendar_acl,
         put_calendar_acl,
+        grant_calendar_acl,
         export_ics,
         import_ics,
     ),
@@ -491,6 +577,7 @@ async fn put_calendar_acl(
         CalendarPatchBody,
         AclBody,
         AclEntryBody,
+        AclGrantBody,
         CalendarView,
         AclEntryView,
         ImportResult,
@@ -511,7 +598,9 @@ pub fn router() -> axum::Router<crate::AppState> {
         )
         .route(
             "/api/calendars/{id}/acl",
-            get(get_calendar_acl).put(put_calendar_acl),
+            get(get_calendar_acl)
+                .post(grant_calendar_acl)
+                .put(put_calendar_acl),
         )
         .route("/api/calendars/{id}/export.ics", get(export_ics))
         .route("/api/calendars/{id}/import", post(import_ics))
@@ -556,7 +645,7 @@ async fn export_ics(
         calendar_core::CalendarCapability::ReadOnly,
     )
     .await?;
-    let ics = crate::sharing_api::build_calendar_ics(&pool, calendar_id, false).await?;
+    let ics = crate::sharing_api::build_calendar_ics(&pool, calendar_id, false, None).await?;
     Ok((
         [(
             axum::http::header::CONTENT_TYPE,

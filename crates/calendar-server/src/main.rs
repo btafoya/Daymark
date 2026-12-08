@@ -266,7 +266,8 @@ impl IntoResponse for AppError {
 impl From<db::DbError> for AppError {
     fn from(e: db::DbError) -> Self {
         match e {
-            db::DbError::NotFound => AppError::Unauthorized,
+            // Not 401: the web UI treats that as signed out.
+            db::DbError::NotFound => AppError::NotFound,
             db::DbError::Conflict(msg) => AppError::Conflict(msg),
             other => AppError::Internal(other.to_string()),
         }
@@ -558,6 +559,7 @@ mod tests {
             ("/api/calendars/{id}/acl", "put"),
             ("/api/calendars/{id}/export.ics", "get"),
             ("/api/calendars/{id}/import", "post"),
+            ("/api/calendars/{id}/acl", "post"),
             ("/api/calendars/{id}/events", "post"),
             ("/api/calendars/{id}/events", "get"),
             ("/api/calendars/{id}/occurrences", "get"),

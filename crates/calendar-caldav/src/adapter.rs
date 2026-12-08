@@ -221,7 +221,7 @@ impl PgDavFs {
             }
             return Ok((cal, CalendarCapability::ReadOnly));
         }
-        db::list_calendars_for_user(&self.pool, creds.user.id)
+        db::list_dav_calendars(&self.pool, creds.user.id)
             .await
             .map_err(fs_err)?
             .into_iter()
@@ -511,7 +511,7 @@ impl GuardedFileSystem<DavAuth> for PgDavFs {
                                 .map(|cal| vec![(cal, CalendarCapability::ReadOnly)])
                                 .map_err(fs_err)?
                         } else {
-                            db::list_calendars_for_user(&self.pool, creds.user.id)
+                            db::list_dav_calendars(&self.pool, creds.user.id)
                                 .await
                                 .map_err(fs_err)?
                         };

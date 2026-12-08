@@ -190,7 +190,7 @@ async fn rewrite_component_sets(
         return internal("PROPFIND response too large");
     };
     let sets: std::collections::HashMap<String, Vec<String>> =
-        db::list_calendars_for_user(pool, creds.user.id)
+        db::list_dav_calendars(pool, creds.user.id)
             .await
             .map(|rows| {
                 rows.into_iter()
@@ -540,6 +540,7 @@ async fn sync_collection(
     // Target is one calendar collection (/calendars/{user}/{slug}) or the
     // home set (/calendars/{user}/), which aggregates every calendar the
     // caller can read behind a single global change_log token.
+    let mut dav_names = std::collections::HashMap::<Uuid, String>::new();
     let (base, calendar_ids, aggregate) = match segments.as_slice() {
         ["calendars", _user, _slug] => {
             let Some((calendar, cap)) = calendar_at(pool, creds, path).await else {
@@ -558,12 +559,15 @@ async fn sync_collection(
             let ids: Vec<Uuid> = if let Some(share_id) = creds.share_calendar_id {
                 vec![share_id]
             } else {
-                db::list_calendars_for_user(pool, creds.user.id)
+                db::list_dav_calendars(pool, creds.user.id)
                     .await
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|(_, cap)| cap.satisfies(CalendarCapability::ReadOnly))
-                    .map(|(cal, _)| cal.id)
+                    .map(|(cal, _)| {
+                        dav_names.insert(cal.id, cal.slug);
+                        cal.id
+                    })
                     .collect()
             };
             (path.trim_end_matches('/').to_string(), ids, true)
@@ -631,7 +635,8 @@ async fn sync_collection(
             "SELECT cl.seq, cl.resource_id, cl.operation, o.etag, o.deleted_at,
                     COALESCE(e.class, t.class, j.class) AS class,
                     COALESCE(o.kind, '') AS kind,
-                    COALESCE(o.href, cl.resource_id::text || '.ics') AS href, c.slug AS slug
+                    COALESCE(o.href, cl.resource_id::text || '.ics') AS href, c.slug AS slug,
+                    c.id AS calendar_id
              FROM change_log cl
              JOIN calendars c ON c.id = cl.calendar_id
              LEFT JOIN calendar_objects o ON o.id = cl.resource_id
@@ -736,8 +741,9 @@ async fn sync_collection(
         .into_iter()
         .map(|row| {
             let deleted = row.is_delete();
+            let slug = dav_names.get(&row.calendar_id).unwrap_or(&row.slug);
             calendar_caldav::store::SyncChange {
-                href_suffix: change_suffix(aggregate, &row.slug, &row.href),
+                href_suffix: change_suffix(aggregate, slug, &row.href),
                 etag: row.etag.filter(|_| !deleted),
                 deleted,
                 calendar_data: data.get(&row.resource_id).cloned(),
@@ -774,6 +780,7 @@ struct ChangeRow {
     kind: String,
     href: String,
     slug: String,
+    calendar_id: Uuid,
 }
 
 impl ChangeRow {
@@ -1698,7 +1705,7 @@ async fn calendar_at(
         }
         return Some((cal, CalendarCapability::ReadOnly));
     }
-    db::list_calendars_for_user(pool, creds.user.id)
+    db::list_dav_calendars(pool, creds.user.id)
         .await
         .ok()?
         .into_iter()
@@ -2280,6 +2287,7 @@ mod tests {
             kind: "VEVENT".into(),
             href: format!("{seq}.ics"),
             slug: "work".into(),
+            calendar_id: Uuid::new_v4(),
         }
     }
 

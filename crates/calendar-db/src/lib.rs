@@ -269,6 +269,33 @@ pub async fn list_calendars_for_user(
         .collect()
 }
 
+/// The collection name under `/calendars/{user}/`. Slugs are unique only per
+/// tenant, so a calendar shared from elsewhere carries part of its id.
+pub fn dav_slug(calendar: &CalendarRow, own_tenant: Uuid) -> String {
+    if calendar.tenant_id == own_tenant {
+        calendar.slug.clone()
+    } else {
+        format!(
+            "{}-{}",
+            calendar.slug,
+            &calendar.id.simple().to_string()[..8]
+        )
+    }
+}
+
+/// [`list_calendars_for_user`] with each `slug` replaced by its DAV name.
+pub async fn list_dav_calendars(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Vec<(CalendarRow, calendar_core::CalendarCapability)>, DbError> {
+    let own_tenant = find_personal_tenant(pool, user_id).await?;
+    let mut rows = list_calendars_for_user(pool, user_id).await?;
+    for (calendar, _) in &mut rows {
+        calendar.slug = dav_slug(calendar, own_tenant);
+    }
+    Ok(rows)
+}
+
 /// The user's capability on one calendar, ignoring soft-deleted calendars.
 pub async fn calendar_capability(
     pool: &PgPool,

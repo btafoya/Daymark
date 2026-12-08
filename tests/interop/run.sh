@@ -206,13 +206,13 @@ step "Event create carries structured location + attendees; PATCH replaces both"
 EV2=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
   -H 'content-type: application/json' -X POST "$BASE/api/calendars/$CAL/events" \
   -d '{"summary":"Located event","starts_at":"2026-09-21T10:00:00Z","ends_at":"2026-09-21T11:00:00Z",
-       "location":{"display_name":"Union Station"},"attendees":[{"email":"carol@example.com"}]}')
+       "location":{"display_name":"Union Station"},"attendees":[{"email":"dana@example.com"}]}')
 EV2_ID=$(echo "$EV2" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
 echo "$EV2" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
 assert d['location']['display_name'] == 'Union Station'
-assert d['attendees'][0]['email'] == 'carol@example.com'
+assert d['attendees'][0]['email'] == 'dana@example.com'
 " || fail "create did not carry location/attendees"
 EV2_ETAG=$(echo "$EV2" | python3 -c "import json,sys;print(json.load(sys.stdin)['etag'])")
 EV2_PATCHED=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
@@ -539,6 +539,96 @@ curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
   -X DELETE "$BASE/api/calendars/$CAL/shares/$SHARE_ID" -o /dev/null
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$DTOKEN:anything" -X PROPFIND -H 'Depth: 1' "$BASE/calendars/alice/work/")
 [ "$CODE" = 401 ] || fail "revoked share must lose DAV access, got $CODE"
+
+step "Sharing between users: add by name, own and shared calendar both reachable over CalDAV"
+register dana dana@example.com password789
+as() { # user method path [json] -> body, then status on the last line
+  curl -s -w '\n%{http_code}' -b "$DATA/$1.jar" -H "X-CSRF-Token: $(csrf "$1")" \
+    -H 'content-type: application/json' -X "$2" "$BASE$3" ${4:+-d "$4"}
+}
+status() { as "$@" | tail -n1; }
+field() { python3 -c "import json,sys;print(json.loads(sys.stdin.readline())$1)"; }
+OWN=$(as dana POST /api/calendars '{"slug":"work","name":"Carol Work"}' | field "['id']")
+[ "$(status alice POST "/api/calendars/$CAL/acl" '{"user":"dana@example.com","capability":"read_write"}')" = 200 ] \
+  || fail "add by email"
+[ "$(status alice POST "/api/calendars/$CAL/acl" '{"user":"dana","capability":"read_only"}')" = 200 ] \
+  || fail "re-adding a user changes their capability"
+as alice GET "/api/calendars/$CAL/acl" | head -n1 | python3 -c "import json,sys
+rows=json.load(sys.stdin)
+c=[r for r in rows if r['username']=='dana']
+assert len(c)==1 and c[0]['capability']=='read_only', rows" || fail "ACL list names the user once"
+[ "$(status alice POST "/api/calendars/$CAL/acl" '{"user":"nobody","capability":"read_only"}')" = 400 ] \
+  || fail "unknown user must 400"
+[ "$(status alice POST "/api/calendars/$CAL/acl" '{"user":"alice","capability":"read_only"}')" = 400 ] \
+  || fail "demoting the last owner must 400"
+SHARED_DAV=$(as dana GET /api/calendars | head -n1 | python3 -c "import json,sys
+print([c['dav_slug'] for c in json.load(sys.stdin) if c['id']=='$CAL'][0])")
+[ "$SHARED_DAV" != work ] || fail "shared calendar needs its own DAV name"
+# App passwords are admin-only, so make dana one for the DAV check.
+/usr/lib/postgresql/16/bin/psql -q "$TEST_DB_URL" -c "UPDATE users SET is_admin = true WHERE username = 'dana'"
+CAROL_APPW=$(as dana POST /api/auth/app-passwords '{"name":"dav"}' | field "['password']")
+dav_name() { curl -s -u "dana:$CAROL_APPW" -X PROPFIND -H 'Depth: 0' "$BASE/calendars/dana/$1/"; }
+dav_name work | grep -q "Carol Work" || fail "own calendar hidden by a shared one"
+dav_name "$SHARED_DAV" | grep -q ">Work<" || fail "shared calendar not reachable"
+HOME_LIST=$(curl -s -u "dana:$CAROL_APPW" -X PROPFIND -H 'Depth: 1' "$BASE/calendars/dana/")
+echo "$HOME_LIST" | grep -q "$SHARED_DAV/" || fail "home listing misses the shared calendar"
+HOME_SYNC=$(curl -s -u "dana:$CAROL_APPW" -X REPORT "$BASE/calendars/dana/" -H 'content-type: application/xml' \
+  --data-binary '<?xml version="1.0"?><D:sync-collection xmlns:D="DAV:"><D:sync-token/><D:prop><D:getetag/></D:prop></D:sync-collection>')
+echo "$HOME_SYNC" | grep -q "$SHARED_DAV/" || fail "home sync href must use the DAV name"
+
+step "Sharing defects: full link subscribes, 404 stays signed in, bad ACL is 400"
+LINK=$(as alice POST "/api/calendars/$CAL/shares" '{}')
+LTOKEN=$(echo "$LINK" | field "['token']"); LID=$(echo "$LINK" | field "['id']")
+[ "$(status dana POST /api/subscriptions "{\"share_token\":\"$BASE/share/$LTOKEN/calendar.ics\"}")" = 201 ] \
+  || fail "subscribe with the full link"
+[ "$(status alice DELETE "/api/calendars/$CAL/shares/$LID")" = 200 ] || fail "revoke"
+[ "$(status alice DELETE "/api/calendars/$CAL/shares/$LID")" = 404 ] || fail "second revoke must 404, not 401"
+ALICE_ID=$(python3 -c "import json;print(json.load(open('$DATA/alice.json'))['user']['id'])")
+OWNER="{\"user_id\":\"$ALICE_ID\",\"capability\":\"owner\",\"can_manage_acl\":true}"
+[ "$(status alice PUT "/api/calendars/$CAL/acl" "{\"entries\":[$OWNER,$OWNER]}")" = 400 ] || fail "duplicate ACL entry must 400"
+[ "$(status alice PUT "/api/calendars/$CAL/acl" "{\"entries\":[$OWNER,{\"user_id\":\"00000000-0000-0000-0000-000000000001\",\"capability\":\"read_only\",\"can_manage_acl\":false}]}")" = 400 ] \
+  || fail "unknown ACL user must 400"
+
+step "Public web view and single-event links"
+mk_event() { as alice POST "/api/calendars/$CAL/events" \
+  "{\"summary\":\"$1\",\"class\":\"$2\",\"starts_at\":\"$(date -u -d '+3 days' +%Y-%m-%dT10:00:00Z)\",\"ends_at\":\"$(date -u -d '+3 days' +%Y-%m-%dT11:00:00Z)\"}" | field "['id']"; }
+PARTY=$(mk_event "Party <b>night</b>" PUBLIC)
+mk_event OtherPublic PUBLIC >/dev/null
+HIDDEN=$(mk_event HiddenOne PRIVATE)
+WTOKEN=$(as alice POST "/api/calendars/$CAL/shares" '{}' | field "['token']")
+PAGE=$(curl -s "$BASE/share/$WTOKEN")
+echo "$PAGE" | grep -q "OtherPublic" || fail "web view lists public events"
+echo "$PAGE" | grep -q "Party &lt;b&gt;night" || fail "web view must escape HTML"
+echo "$PAGE" | grep -q "HiddenOne" && fail "PRIVATE event leaked into web view"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$BASE/share/bogus")" = 404 ] || fail "bogus web view 404"
+ETOKEN=$(as alice POST "/api/calendars/$CAL/shares" "{\"event_id\":\"$PARTY\"}" | field "['token']")
+for url in "$BASE/share/$ETOKEN" "$BASE/share/$ETOKEN/calendar.ics"; do
+  OUT=$(curl -s "$url")
+  echo "$OUT" | grep -q "Party" || fail "event link shows its event ($url)"
+  echo "$OUT" | grep -q "OtherPublic" && fail "event link exposes other events ($url)"
+done
+[ "$(status dana POST /api/subscriptions "{\"share_token\":\"$ETOKEN\"}")" = 400 ] || fail "event link cannot be subscribed"
+[ "$(status alice POST "/api/calendars/$CAL/shares" "{\"event_id\":\"$HIDDEN\"}")" = 400 ] || fail "private event link must 400"
+[ "$(status alice POST "/api/calendars/$CAL/shares" "{\"event_id\":\"$PARTY\",\"allows_caldav\":true}")" = 400 ] || fail "event link has no CalDAV"
+[ "$(status alice POST "/api/calendars/$OWN/shares" "{\"event_id\":\"$PARTY\"}")" = 404 ] || fail "foreign calendar share"
+as alice POST "/api/calendars/$CAL/shares" '{"allows_caldav":true}' | field "['caldav_path']" \
+  | grep -qx "/calendars/alice/work/" || fail "CalDAV path returned"
+# A PRIVATE override of a PUBLIC series stays hidden from outsiders.
+D4=$(date -u -d '+4 days' +%Y-%m-%d); D5=$(date -u -d '+5 days' +%Y-%m-%d)
+SERIES=$(as alice POST "/api/calendars/$CAL/events" "{\"summary\":\"Standup\",\"uid\":\"standup@interop\",\"class\":\"PUBLIC\",\"rrule\":\"FREQ=DAILY;COUNT=3\",\"starts_at\":\"${D4}T09:00:00Z\",\"ends_at\":\"${D4}T09:15:00Z\"}" | field "['id']")
+[ "$(status alice POST "/api/calendars/$CAL/events" "{\"summary\":\"SecretOverride\",\"uid\":\"standup@interop\",\"class\":\"PRIVATE\",\"master_event_id\":\"$SERIES\",\"recurrence_id_at\":\"${D5}T09:00:00Z\",\"starts_at\":\"${D5}T09:00:00Z\",\"ends_at\":\"${D5}T09:15:00Z\"}")" = 201 ] \
+  || fail "override create"
+curl -s "$BASE/share/$WTOKEN" | grep -q "Standup" || fail "series in web view"
+curl -s "$BASE/share/$WTOKEN" | grep -q "SecretOverride" && fail "PRIVATE override leaked into web view"
+SUB=$(as dana POST /api/subscriptions "{\"share_token\":\"$WTOKEN\"}" | field "['id']")
+as dana GET "/api/subscriptions/$SUB/occurrences" | grep -q "SecretOverride" && fail "PRIVATE override leaked to a subscriber"
+# Deleting the calendar ends its links.
+GONE=$(as alice POST /api/calendars '{"slug":"gone","name":"Gone"}' | field "['id']")
+GTOKEN=$(as alice POST "/api/calendars/$GONE/shares" '{}' | field "['token']")
+[ "$(status alice DELETE "/api/calendars/$GONE")" = 200 ] || fail "delete calendar"
+for url in "$BASE/share/$GTOKEN" "$BASE/share/$GTOKEN/calendar.ics"; do
+  [ "$(curl -s -o /dev/null -w '%{http_code}' "$url")" = 404 ] || fail "deleted calendar still served ($url)"
+done
 
 step "Audit log records mutations"
 curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" -H 'content-type: application/json' \

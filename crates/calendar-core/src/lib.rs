@@ -104,6 +104,8 @@ pub struct AclEntry {
 pub enum AclError {
     #[error("calendar must have at least one owner")]
     NoOwner,
+    #[error("a user can appear only once")]
+    DuplicateUser,
 }
 
 /// Validated ACL set: owner rows imply `can_manage_acl`, at least one owner.
@@ -119,6 +121,10 @@ impl AclSet {
             .any(|e| e.capability == CalendarCapability::Owner)
         {
             return Err(AclError::NoOwner);
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !entries.iter().all(|e| seen.insert(e.principal_user_id)) {
+            return Err(AclError::DuplicateUser);
         }
         Ok(Self {
             entries: entries.to_vec(),

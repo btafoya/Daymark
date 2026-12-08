@@ -59,3 +59,7 @@ Google Places integration (web UI event form autocomplete) runs entirely server-
 ## ADR-015 Tasks and journals are stored as typed relational components
 
 VTODO and VJOURNAL are first-class stored components (`tasks`, `journals`) with per-collection component sets. Supersedes ADR-011. ADR-011's reasoning still holds for opaque storage: unmodelled properties are kept in `extra_props` beside normalized columns, never as an ICS blob. Resources are addressed by client-chosen href; a resource is a whole series (master plus RECURRENCE-ID overrides). Design and implementation plan: `docs/TASKS_JOURNALS_DESIGN.md`.
+
+## ADR-016 Sharing between users is by exact name; shared calendars have their own DAV name
+
+Each account has its own personal tenant, so there is no browsable user list: an owner adds someone by exact username or email address. Calendar slugs are unique only per tenant, so under `/calendars/{user}/` a calendar from another tenant is named `{slug}-{first 8 hex of its id}`. The name is stable and never hides one of the user's own calendars.

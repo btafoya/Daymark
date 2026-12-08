@@ -84,8 +84,8 @@ Calendar and contact infrastructure without deploying a groupware suite.
 
 ### Collaboration
 
-- **ACLs** — multiple owners per calendar, owner/read-write/read-only/free-busy capabilities.
-- **Public sharing** — revocable, optionally-expiring share tokens; anonymous read-only `.ics` feeds that withhold private/confidential events and attendee contact data. A share token also works as a read-only CalDAV credential when `allows_caldav` is set.
+- **ACLs** — multiple owners per calendar, owner/read-write/read-only/free-busy capabilities. Share with another user by their exact username or email address.
+- **Public sharing** — revocable, optionally-expiring share tokens; anonymous read-only web views and `.ics` feeds, for a whole calendar or a single event, that withhold private/confidential events and attendee contact data. A share token also works as a read-only CalDAV credential when `allows_caldav` is set.
 - **Attendees** — invite by email or by phone alone; `sms:` attendee URIs round-trip through iCalendar.
 - **Scheduling** — outbound iTIP invitations and cancellations, inbound iMIP replies via a Postmark webhook. Attendees on the same tenant get organizer-rebuilt copies of the event directly — no email involved — and their replies round-trip internally. Sender identity is trusted from Postmark's inbound pipeline (SPF/DKIM/DMARC happen there); the server only checks the From against the attendee list. Do not configure the webhook if you do not trust your inbound mail pipeline.
 
@@ -377,7 +377,7 @@ curl -s -b cookies.txt -H "X-CSRF-Token: $CSRF" \
 # -> {"token": "...", ...}
 ```
 
-The resulting feed (`https://your-host/share/<token>/calendar.ics`) needs no authentication and can be subscribed to from any calendar app. Revoke it any time via `DELETE /api/calendars/<calendar-id>/shares/<share-id>`.
+The resulting web view (`https://your-host/share/<token>`) and feed (`https://your-host/share/<token>/calendar.ics`) need no authentication; calendar apps subscribe to the feed. Pass `"event_id"` to share one event only, or `"expires_at"` to end the link automatically. Revoke it any time via `DELETE /api/calendars/<calendar-id>/shares/<share-id>`.
 
 Pass `"allows_caldav": true` when creating the share and the token also works as a read-only CalDAV credential: point a DAV client at the same server, authenticate with the **token as the username** (any password). The share principal sees only that calendar, only PUBLIC events, and can never write; revocation or expiry cuts DAV access on the next request.
 

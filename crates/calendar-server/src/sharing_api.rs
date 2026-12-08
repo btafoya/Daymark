@@ -25,6 +25,8 @@ use uuid::Uuid;
 struct ShareBody {
     allows_caldav: Option<bool>,
     expires_at: Option<DateTime<Utc>>,
+    /// Share one event instead of the whole calendar (web view and .ics only).
+    event_id: Option<Uuid>,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -34,11 +36,15 @@ struct ShareCreatedView {
     token: String,
     allows_caldav: bool,
     expires_at: Option<DateTime<Utc>>,
+    /// CalDAV collection path when `allows_caldav`: sign in with the token as
+    /// the username and any password.
+    caldav_path: Option<String>,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
 struct ShareView {
     id: Uuid,
+    event_id: Option<Uuid>,
     allows_caldav: bool,
     expires_at: Option<DateTime<Utc>>,
     created_at: chrono::DateTime<Utc>,
@@ -63,14 +69,35 @@ async fn create_share(
 ) -> Result<impl IntoResponse, AppError> {
     let auth = resolve_auth(&pool, &headers).await?;
     require_csrf(&auth, &headers)?;
-    require_capability(&pool, calendar_id, auth.user.id, CalendarCapability::Owner).await?;
+    let calendar =
+        require_capability(&pool, calendar_id, auth.user.id, CalendarCapability::Owner).await?;
+    let allows_caldav = body.allows_caldav.unwrap_or(false);
+    let event_id = match body.event_id {
+        None => None,
+        Some(id) => {
+            let (event, _) = db::get_event(&pool, id).await?;
+            if event.calendar_id != calendar_id {
+                return Err(AppError::NotFound);
+            }
+            if !matches!(event.class.as_deref(), None | Some("PUBLIC")) {
+                return Err(AppError::bad_request(
+                    "private and confidential events cannot be shared by link",
+                ));
+            }
+            if allows_caldav {
+                return Err(AppError::bad_request("event links have no CalDAV access"));
+            }
+            // An occurrence override shares its whole series.
+            Some(event.master_event_id.unwrap_or(event.id))
+        }
+    };
     let token = calendar_auth::generate_secret();
     let share = db::sharing::create_share(
         &pool,
         calendar_id,
-        None, // ponytail: single-event shares land with the event view page
+        event_id,
         &calendar_auth::sha256(token.as_bytes()),
-        body.allows_caldav.unwrap_or(false),
+        allows_caldav,
         auth.user.id,
         body.expires_at,
     )
@@ -82,6 +109,9 @@ async fn create_share(
             token, // shown exactly once; only its sha256 is stored
             allows_caldav: share.allows_caldav,
             expires_at: share.expires_at,
+            caldav_path: share
+                .allows_caldav
+                .then(|| format!("/calendars/{}/{}/", auth.user.username, calendar.slug)),
         }),
     ))
 }
@@ -107,6 +137,7 @@ async fn list_shares(
         rows.iter()
             .map(|s| ShareView {
                 id: s.id,
+                event_id: s.event_id,
                 allows_caldav: s.allows_caldav,
                 expires_at: s.expires_at,
                 created_at: s.created_at,
@@ -143,6 +174,7 @@ async fn revoke_share(
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]
 struct SubscribeBody {
+    /// The token, or the whole share link.
     share_token: String,
     color: Option<String>,
 }
@@ -164,6 +196,15 @@ struct SubscriptionView {
     live: bool,
 }
 
+/// Accepts a bare token or a `…/share/{token}[/calendar.ics]` link.
+fn token_from(input: &str) -> &str {
+    let input = input.trim();
+    match input.split_once("/share/") {
+        Some((_, rest)) => rest.split(['/', '?', '#']).next().unwrap_or_default(),
+        None => input,
+    }
+}
+
 #[utoipa::path(
     post,
     path = "/api/subscriptions",
@@ -180,10 +221,15 @@ async fn subscribe(
 ) -> Result<impl IntoResponse, AppError> {
     let auth = resolve_auth(&pool, &headers).await?;
     require_csrf(&auth, &headers)?;
-    let share =
-        db::sharing::find_live_share(&pool, &calendar_auth::sha256(body.share_token.as_bytes()))
-            .await
-            .map_err(|_| AppError::NotFound)?;
+    let share = db::sharing::find_live_share(
+        &pool,
+        &calendar_auth::sha256(token_from(&body.share_token).as_bytes()),
+    )
+    .await
+    .map_err(|_| AppError::NotFound)?;
+    if share.event_id.is_some() {
+        return Err(AppError::bad_request("event links cannot be subscribed"));
+    }
     let row = db::sharing::create_subscription(&pool, auth.user.id, share.id, body.color).await?;
     Ok((
         axum::http::StatusCode::CREATED,
@@ -369,6 +415,7 @@ pub(crate) async fn build_calendar_ics(
     pool: &PgPool,
     calendar_id: Uuid,
     for_public: bool,
+    event_id: Option<Uuid>,
 ) -> Result<String, DbError> {
     let (rows, tasks, journals) = if for_public {
         (
@@ -383,10 +430,15 @@ pub(crate) async fn build_calendar_ics(
             db::sharing::list_export_journals(pool, calendar_id).await,
         )
     };
-    let (rows, tasks, journals) = match (rows, tasks, journals) {
+    let (mut rows, mut tasks, mut journals) = match (rows, tasks, journals) {
         (Ok(r), Ok(t), Ok(j)) => (r, t, j),
         _ => return Err(DbError::Conflict("calendar feed query failed".into())),
     };
+    if let Some(id) = event_id {
+        rows.retain(|r| r.id == id || r.master_event_id == Some(id));
+        tasks.clear();
+        journals.clear();
+    }
     // Client-supplied VTIMEZONEs ride along so TZID-qualified events stay
     // interpretable (ADR-012).
     let zones = db::timezones::list_for_calendar(pool, calendar_id)
@@ -430,13 +482,10 @@ pub(crate) async fn public_feed(
     State(AppState { pool, .. }): State<AppState>,
     Path(token): Path<String>,
 ) -> axum::response::Response {
-    let Some(share) = db::sharing::find_live_share(&pool, &calendar_auth::sha256(token.as_bytes()))
-        .await
-        .ok()
-    else {
+    let Some((share, _)) = live_share(&pool, &token).await else {
         return (axum::http::StatusCode::NOT_FOUND, "not found").into_response();
     };
-    match build_calendar_ics(&pool, share.calendar_id, true).await {
+    match build_calendar_ics(&pool, share.calendar_id, true, share.event_id).await {
         Ok(ics) => (
             axum::http::StatusCode::OK,
             [(
@@ -448,6 +497,177 @@ pub(crate) async fn public_feed(
             .into_response(),
         Err(_) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "feed failed").into_response(),
     }
+}
+
+/// A usable share token and its calendar (a deleted calendar ends the share).
+async fn live_share(
+    pool: &PgPool,
+    token: &str,
+) -> Option<(db::sharing::ShareRow, db::CalendarRow)> {
+    let share = db::sharing::find_live_share(pool, &calendar_auth::sha256(token.as_bytes()))
+        .await
+        .ok()?;
+    let calendar = db::get_calendar(pool, share.calendar_id).await.ok()?;
+    Some((share, calendar))
+}
+
+// ============ anonymous web view ============
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Human-readable time of one occurrence, in the event's own timezone.
+fn when_text(occurrence: &serde_json::Value, event: &serde_json::Value) -> String {
+    let instant = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+    };
+    let date = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<chrono::NaiveDate>().ok());
+    const DAY: &str = "%a %e %b %Y";
+    if let Some(first) = date(&occurrence["date"]) {
+        // end_date is exclusive (RFC 5545).
+        let days = match (date(&event["start_date"]), date(&event["end_date"])) {
+            (Some(s), Some(e)) => (e - s).num_days().max(1),
+            _ => 1,
+        };
+        let last = first + chrono::Duration::days(days - 1);
+        return if last == first {
+            first.format(DAY).to_string()
+        } else {
+            format!("{} to {}", first.format(DAY), last.format(DAY))
+        };
+    }
+    let Some(start) = instant(&occurrence["at"]) else {
+        return String::new();
+    };
+    let zone: chrono_tz::Tz = event["tzid"]
+        .as_str()
+        .and_then(|z| z.parse().ok())
+        .unwrap_or(chrono_tz::UTC);
+    let local = start.with_timezone(&zone);
+    let mut out = local.format("%a %e %b %Y, %H:%M").to_string();
+    if let (Some(s), Some(e)) = (instant(&event["starts_at"]), instant(&event["ends_at"])) {
+        let end = (start + (e - s)).with_timezone(&zone);
+        let format = if end.date_naive() == local.date_naive() {
+            "%H:%M"
+        } else {
+            "%a %e %b %Y, %H:%M"
+        };
+        out.push_str(&format!(" to {}", end.format(format)));
+    }
+    format!("{out} {}", local.format("%Z"))
+}
+
+fn view_html(title: &str, token: &str, mut items: Vec<serde_json::Value>) -> String {
+    // An overridden occurrence may have moved; show where it is now.
+    for item in &mut items {
+        if item["is_exception"] == true {
+            let event = item["event"].clone();
+            if item["occurrence"]["kind"] == "all_day" {
+                item["occurrence"]["date"] = event["start_date"].clone();
+            } else {
+                item["occurrence"]["at"] = event["starts_at"].clone();
+            }
+        }
+    }
+    let key = |item: &serde_json::Value| {
+        let o = &item["occurrence"];
+        o["at"]
+            .as_str()
+            .or(o["date"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    items.sort_by_key(key);
+    let mut list = String::new();
+    for item in items.iter().take(500) {
+        let event = &item["event"];
+        list.push_str(&format!(
+            "<li><h2>{}</h2><p>{}</p>",
+            escape_html(event["summary"].as_str().unwrap_or("(untitled)")),
+            escape_html(&when_text(&item["occurrence"], event)),
+        ));
+        let place: Vec<&str> = ["display_name", "formatted_address"]
+            .iter()
+            .filter_map(|k| event["location"][*k].as_str())
+            .collect();
+        if !place.is_empty() {
+            list.push_str(&format!("<p>{}</p>", escape_html(&place.join(", "))));
+        }
+        if let Some(text) = event["description_text"].as_str() {
+            list.push_str(&format!("<p class=\"d\">{}</p>", escape_html(text)));
+        }
+        list.push_str("</li>");
+    }
+    if list.is_empty() {
+        list.push_str("<li>No upcoming events.</li>");
+    }
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>{title}</title><style>:root{{color-scheme:light dark}}\
+         body{{font-family:system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}}\
+         ul{{list-style:none;padding:0}}li{{border-top:1px solid #8884;padding:.5rem 0}}\
+         h2{{font-size:1.1rem;margin:0}}p{{margin:.25rem 0}}.d{{white-space:pre-wrap}}</style>\
+         </head><body><h1>{title}</h1>\
+         <p><a href=\"/share/{token}/calendar.ics\">Subscribe (.ics)</a></p>\
+         <ul>{list}</ul></body></html>",
+        title = escape_html(title),
+        token = escape_html(token),
+    )
+}
+
+/// GET /share/{token} — read-only web view (docs/PRD.md section 5). Same
+/// privacy rule as the feed.
+async fn public_view(
+    State(AppState { pool, .. }): State<AppState>,
+    Path(token): Path<String>,
+) -> axum::response::Response {
+    use axum::http::{StatusCode, header};
+    let Some((share, calendar)) = live_share(&pool, &token).await else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let now = Utc::now();
+    let day = chrono::Duration::days(1);
+    let occurrences = |from, to| {
+        crate::events_api::public_occurrences(&pool, calendar.id, share.event_id, from, to)
+    };
+    let mut found = occurrences(now - day, now + day * 365).await;
+    // A single-event link must still show an event outside that window.
+    if share.event_id.is_some() && matches!(&found, Ok(list) if list.is_empty()) {
+        found = occurrences(now - day * 3650, now + day * 1825).await;
+    }
+    let Ok(found) = found else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "view failed").into_response();
+    };
+    let items = found
+        .into_iter()
+        .filter_map(|o| serde_json::to_value(o).ok())
+        .collect();
+    let title = if share.event_id.is_some() {
+        "Shared event"
+    } else {
+        calendar.name.as_str()
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'",
+            ),
+            // The token is in the URL.
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        view_html(title, &token, items),
+    )
+        .into_response()
 }
 
 // ============ router ============
@@ -467,6 +687,7 @@ pub fn router() -> axum::Router<crate::AppState> {
             post(subscribe).get(list_subscriptions),
         )
         .route("/api/subscriptions/{id}", delete(unsubscribe))
+        .route("/share/{token}", get(public_view))
         .route("/share/{token}/calendar.ics", get(public_feed))
 }
 

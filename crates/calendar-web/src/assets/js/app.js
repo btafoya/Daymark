@@ -188,10 +188,16 @@
   function updateTabs() {
     var cal = state.currentCalendar;
     $('#tab-bar-row').prop('hidden', !cal);
-    $('#tab-btn-tasks, #tab-btn-journals').prop('hidden', !!(cal && cal.readOnly));
+    // Subscriptions and "All Calendars" have no tasks/journals API; a
+    // read-only member can look at those panes but not use them.
+    var noApi = !!(cal && (cal.unified || cal.subscriptionId));
+    $('#tab-btn-tasks, #tab-btn-journals').prop('hidden', noApi);
+    $('#tab-tasks, #tab-journals, #tab-categories').prop('inert', !!(cal && cal.readOnly));
     $('#tab-btn-rules').prop('hidden', !(cal && !cal.readOnly && state.userIsAdmin));
     $('#tab-btn-categories').prop('hidden', !!(cal && cal.unified));
-    $('#share-btn, #import-btn, #export-btn').prop('hidden', !!(cal && cal.unified));
+    $('#share-btn').prop('hidden', !(cal && cal.my_capability === 'owner'));
+    $('#import-btn').prop('hidden', !!(cal && cal.readOnly));
+    $('#export-btn').prop('hidden', noApi);
     if (cal && $('#cal-tabs [data-tab="' + currentTab() + '"]').prop('hidden')) {
       showTab('calendar');
     }
@@ -216,7 +222,14 @@
   var ALL_CALENDARS = { id: 'all', name: 'All Calendars', color: null, readOnly: true, unified: true };
   $('#cal-all-item').on('click', function () { selectCalendar(ALL_CALENDARS); });
 
+  // Free/busy access gives no event details, so there is nothing to open.
+  function canView(cal) { return cal.my_capability !== 'free_busy'; }
+
   function selectCalendar(cal) {
+    if (!canView(cal)) {
+      errorDialog('You can only see free/busy times for this calendar.');
+      return;
+    }
     state.currentCalendar = cal;
     $('#cal-list li, #sub-list li, #cal-all-item').removeClass('active');
     $('#cal-list li[data-id="' + cal.id + '"], #sub-list li[data-id="' + cal.id + '"], #cal-all-item[data-id="' + cal.id + '"]').addClass('active');
@@ -371,6 +384,9 @@
 
   function loadCalendars() {
     return api('GET', '/api/calendars').done(function (list) {
+      list.forEach(function (c) {
+        c.readOnly = c.read_only || (c.my_capability !== 'owner' && c.my_capability !== 'read_write');
+      });
       state.calendars = list;
       renderCalList(list);
       updateCalendarVisibility();
@@ -383,7 +399,8 @@
           : state.wantCalendar ? list.find(function (c) { return c.id === state.wantCalendar; })
           : null;
         state.wantCalendar = null;
-        if (want || list.length) { selectCalendar(want || list[0]); }
+        want = want && canView(want) ? want : list.find(canView);
+        if (want) { selectCalendar(want); }
         if (state.wantTab) {
           var t = state.wantTab;
           state.wantTab = null;
@@ -435,12 +452,11 @@
   }
 
   // CalDAV/CardDAV connection details. The {user} path segment is ignored by
-  // the DAV handler (calendars match on slug within the caller's access), so
-  // the logged-in username works for shared calendars too.
+  // the DAV handler; a calendar shared with you has its own dav_slug.
   function showConnInfo(cal) {
     var $modal = $('#conn-modal');
     var base = window.location.origin;
-    var calUrl = function (c) { return base + '/calendars/' + state.username + '/' + c.slug + '/'; };
+    var calUrl = function (c) { return base + '/calendars/' + state.username + '/' + (c.dav_slug || c.slug) + '/'; };
     $modal.find('#conn-server').val(base);
     $modal.find('#conn-username').val(state.username);
     $modal.find('#conn-caldav-root').val(base + '/calendars/' + state.username + '/');
@@ -696,7 +712,7 @@
       // ponytail: one fetch per calendar, fine while calendar counts are
       // small (same assumption the single-calendar endpoint already makes,
       // events_api.rs:466); add a batch endpoint if that stops holding.
-      var all = state.calendars.concat(state.subscriptions || []);
+      var all = state.calendars.filter(canView).concat(state.subscriptions || []);
       return Promise.all(all.map(function (c) { return occurrencesFor(c, params); }))
         .then(function (perCal) { return [].concat.apply([], perCal); });
     }
@@ -985,6 +1001,8 @@
         : mode === 'duplicate' ? 'Duplicate event'
         : 'Event');
     $('#ev-delete').prop('hidden', mode !== 'edit');
+    $('#ev-share').prop('hidden', mode !== 'edit' ||
+      !(state.currentCalendar && state.currentCalendar.my_capability === 'owner'));
     $('#ev-attachments-section').prop('hidden', mode !== 'edit');
     // A single-occurrence edit can't touch the series rule; the picker is
     // meaningless there. 'split' keeps it (the continuation carries it).
@@ -1427,7 +1445,8 @@
     var tbody = $('#acl-rows').empty();
     state.currentAcl.forEach(function (entry) {
       var row = $('<tr>');
-      row.append($('<td>').text(entry.user_id));
+      row.append($('<td>').text(entry.display_name
+        ? entry.display_name + ' (' + entry.username + ')' : entry.username));
       row.append($('<td>').text(capText(entry.capability) || entry.capability));
       var btn = $('<button class="btn btn-sm btn-outline-danger" type="button">Remove</button>');
       btn.on('click', function () {
@@ -1451,54 +1470,23 @@
       .done(function () {
         toast('Access updated.');
         loadAcl();
-      });
+      })
+      // The row was already dropped locally; show what the server still has.
+      .fail(loadAcl);
   }
-
-  // ACL additions go through the tenant directory, not a raw user UUID: the
-  // same autocomplete the attendee search uses, filtered to directory rows
-  // (their ids are user ids).
-  var aclUserId = null;
-  var aclUserTimer = null;
-  function hideAclResults() {
-    $('#acl-user-results').empty().prop('hidden', true);
-  }
-  $('#acl-user').on('input', function () {
-    aclUserId = null;
-    var q = $(this).val().trim();
-    window.clearTimeout(aclUserTimer);
-    if (q.length < 2) { hideAclResults(); return; }
-    aclUserTimer = window.setTimeout(function () {
-      api('GET', '/api/contacts/autocomplete?q=' + encodeURIComponent(q)).done(function (list) {
-        var $results = $('#acl-user-results').empty();
-        (list || []).filter(function (c) { return c.directory; }).forEach(function (c) {
-          var reach = (c.emails && c.emails[0] && c.emails[0].email) || c.id;
-          $('<button type="button" class="list-group-item list-group-item-action py-1"></button>')
-            .append($('<div>').text(c.full_name || reach))
-            .append($('<small class="text-body-secondary d-block">').text(reach + ' · directory'))
-            .on('click', function () {
-              aclUserId = c.id;
-              $('#acl-user').val(c.full_name || reach);
-              hideAclResults();
-            })
-            .appendTo($results);
-        });
-        if (!$results.children().length) {
-          $results.append('<div class="list-group-item text-body-secondary py-1">No directory users match.</div>');
-        }
-        $results.prop('hidden', false);
-      });
-    }, 200);
-  });
-  $(document).on('click', function (e) {
-    if (!$(e.target).closest('#acl-user, #acl-user-results').length) { hideAclResults(); }
-  });
 
   $('#acl-add').on('click', function () {
-    if (!aclUserId) { return; }
-    state.currentAcl.push({ user_id: aclUserId, capability: $('#acl-cap').val(), can_manage_acl: false });
-    saveAcl();
-    aclUserId = null;
-    $('#acl-user').val('');
+    var user = $('#acl-user').val().trim();
+    if (!user) { return; }
+    api('POST', '/api/calendars/' + state.currentCalendar.id + '/acl',
+      { user: user, capability: $('#acl-cap').val() }).done(function () {
+      $('#acl-user').val('');
+      toast('Access updated.');
+      loadAcl();
+    });
+  });
+  $('#acl-user').on('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); $('#acl-add').trigger('click'); }
   });
 
   function renderShares() {
@@ -1507,7 +1495,12 @@
     var list = $('<ul class="list-group">');
     state.currentShares.forEach(function (s) {
       var item = $('<li class="list-group-item d-flex justify-content-between align-items-center">');
-      item.append($('<span>').text((s.allows_caldav ? 'CalDAV link' : 'Public link') + ' — created ' + s.created_at));
+      var kind = s.event_id ? 'Event link' : s.allows_caldav ? 'CalDAV link' : 'Public link';
+      var expires = !s.expires_at ? 'never expires'
+        : (new Date(s.expires_at) < new Date() ? 'expired ' : 'expires ') +
+          new Date(s.expires_at).toLocaleDateString();
+      item.append($('<span>').text(kind + ' — created ' +
+        new Date(s.created_at).toLocaleDateString() + ', ' + expires));
       var btn = $('<button class="btn btn-sm btn-outline-danger" type="button">Revoke</button>');
       btn.on('click', function () {
         api('DELETE', '/api/calendars/' + state.currentCalendar.id + '/shares/' + s.id).done(loadShares);
@@ -1525,13 +1518,30 @@
     });
   }
 
-  function createShare(allowsCaldav) {
-    api('POST', '/api/calendars/' + state.currentCalendar.id + '/shares', { allows_caldav: allowsCaldav })
+  // The web page link works for people and for "Subscribe" here; calendar apps
+  // need the .ics form, and CalDAV signs in with the token as the username.
+  function shareDetails(share, url) {
+    var $box = $('<div class="small text-start">');
+    var line = function (label, value) {
+      $box.append($('<div class="mb-1 text-break">').append($('<strong>').text(label + ': '), $('<span>').text(value)));
+    };
+    line('Calendar app (.ics)', url + '/calendar.ics');
+    if (share.caldav_path) {
+      line('CalDAV address', window.location.origin + share.caldav_path);
+      line('CalDAV username', share.token);
+      line('CalDAV password', 'anything');
+    }
+    return $box[0];
+  }
+
+  function createShare(options) {
+    api('POST', '/api/calendars/' + state.currentCalendar.id + '/shares', options)
       .done(function (share) {
-        var url = window.location.origin + '/share/' + share.token + '/calendar.ics';
+        var url = window.location.origin + '/share/' + share.token;
         Swal.fire($.extend({}, BUTTONS, {
           icon: 'info',
           title: 'Copy the link now — shown only once',
+          html: shareDetails(share, url),
           input: 'text',
           inputValue: url,
           inputAttributes: { readonly: true },
@@ -1555,11 +1565,26 @@
       });
   }
 
-  $('#share-create').on('click', function () { createShare(false); });
-  $('#share-create-caldav').on('click', function () { createShare(true); });
+  function calendarShare(allowsCaldav) {
+    var day = $('#share-expires').val();
+    createShare({
+      allows_caldav: allowsCaldav,
+      // Through the end of the chosen day, local time.
+      expires_at: day ? new Date(day + 'T23:59:59').toISOString() : null,
+    });
+  }
+  $('#share-create').on('click', function () { calendarShare(false); });
+  $('#share-create-caldav').on('click', function () { calendarShare(true); });
+  $('#ev-share').on('click', function () {
+    if (!state.editingEventId) { return; }
+    var id = state.editingEventId;
+    modal('event-modal').hide();
+    createShare({ event_id: id });
+  });
 
   $('#share-btn').on('click', function () {
     if (!state.currentCalendar) { return; }
+    $('#acl-user, #share-expires').val('');
     loadAcl();
     loadShares();
     modal('share-modal').show();
