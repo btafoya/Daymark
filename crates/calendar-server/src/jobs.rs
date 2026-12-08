@@ -1037,7 +1037,7 @@ fn alarm_triggers(
     };
     expanded
         .into_iter()
-        .filter(|p| !is_completed_occurrence(scan, *p, resolver))
+        .filter(|p| !is_replaced_occurrence(scan, *p, resolver))
         .filter_map(|p| match p {
             DateOrDateTime::Timed(at) => Some(at),
             DateOrDateTime::AllDay(date) => day_start_instant(date, scan.tzid.as_deref(), resolver),
@@ -1046,15 +1046,14 @@ fn alarm_triggers(
         .collect()
 }
 
-/// True when `point` is a completed occurrence of a recurring task (design
-/// §6). Compared in wall-clock space, like `next_open`: overrides store the
-/// local time or the date.
-fn is_completed_occurrence(
+/// True when an override replaces `point` (design §6). Compared in wall-clock
+/// space, like `next_open`: overrides store the local time or the date.
+fn is_replaced_occurrence(
     scan: &alarms::ScanRow,
     point: DateOrDateTime,
     resolver: &calendar_core::recurrence::TzResolver,
 ) -> bool {
-    if scan.completed_occurrences.is_empty() {
+    if scan.replaced_occurrences.is_empty() {
         return false;
     }
     let key = match point {
@@ -1068,7 +1067,7 @@ fn is_completed_occurrence(
         }
         DateOrDateTime::AllDay(date) => db::tasks::Occurrence::AllDay(date),
     };
-    scan.completed_occurrences.contains(&key)
+    scan.replaced_occurrences.contains(&key)
 }
 
 /// The notification `data` envelope: the subject id under the key the
@@ -1635,7 +1634,7 @@ mod tests {
             exdate: event.exdate,
             tzid: event.tzid,
             floating: event.floating,
-            completed_occurrences: Vec::new(),
+            replaced_occurrences: Vec::new(),
         }
     }
 
@@ -1677,7 +1676,7 @@ mod tests {
             exdate: serde_json::Value::Null,
             tzid: tzid.map(str::to_string),
             floating: tzid.is_none(),
-            completed_occurrences: Vec::new(),
+            replaced_occurrences: Vec::new(),
         }
     }
 
@@ -1909,7 +1908,7 @@ mod tests {
             Some("FREQ=DAILY;COUNT=3"),
             -900,
         );
-        scan.completed_occurrences = vec![db::tasks::Occurrence::Timed(
+        scan.replaced_occurrences = vec![db::tasks::Occurrence::Timed(
             timed("2026-01-16T10:00:00Z").naive_utc(),
         )];
         let (lookback, horizon) = window();

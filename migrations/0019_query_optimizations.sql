@@ -34,15 +34,18 @@ ALTER TABLE task_alarms ADD COLUMN next_scan_at timestamptz NOT NULL DEFAULT '-i
 CREATE INDEX event_alarms_scan_idx ON event_alarms(next_scan_at);
 CREATE INDEX task_alarms_scan_idx ON task_alarms(next_scan_at);
 
+-- An override changes which occurrences its master fires, so both reset.
 CREATE FUNCTION reset_event_alarm_scan() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    changed events := COALESCE(NEW, OLD);
 BEGIN
-    UPDATE event_alarms SET next_scan_at = '-infinity' WHERE event_id = NEW.id;
+    UPDATE event_alarms SET next_scan_at = '-infinity'
+    WHERE event_id IN (changed.id, changed.master_event_id);
     RETURN NULL;
 END $$;
-CREATE TRIGGER events_reset_alarm_scan AFTER UPDATE ON events
+CREATE TRIGGER events_reset_alarm_scan AFTER INSERT OR UPDATE OR DELETE ON events
     FOR EACH ROW EXECUTE FUNCTION reset_event_alarm_scan();
 
--- An override's completion state changes which occurrences its master fires.
 CREATE FUNCTION reset_task_alarm_scan() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     changed tasks := COALESCE(NEW, OLD);

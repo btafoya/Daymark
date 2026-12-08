@@ -155,9 +155,10 @@ pub struct ScanRow {
     pub tzid: Option<String>,
     /// Wall clock stored as if UTC (no tzid semantics).
     pub floating: bool,
-    /// Completed RECURRENCE-ID occurrences of a recurring task master; their
-    /// occurrences are skipped during expansion (design §6).
-    pub completed_occurrences: Vec<super::tasks::Occurrence>,
+    /// RECURRENCE-IDs of a recurring master's overrides. An override (moved,
+    /// cancelled, completed) replaces its occurrence and owns its alarms, so
+    /// the master's skip it (design §6).
+    pub replaced_occurrences: Vec<super::tasks::Occurrence>,
 }
 
 fn point(at: Option<DateTime<Utc>>, date: Option<NaiveDate>) -> Option<DateOrDateTime> {
@@ -220,7 +221,7 @@ impl EventScan {
             exdate: self.exdate,
             tzid: self.tzid,
             floating: self.floating,
-            completed_occurrences: Vec::new(),
+            replaced_occurrences: Vec::new(),
         }
     }
 }
@@ -240,7 +241,6 @@ struct TaskScan {
     subject_id: Uuid,
     calendar_id: Uuid,
     summary: String,
-    master_task_id: Option<Uuid>,
     starts_at: Option<DateTime<Utc>>,
     start_date: Option<NaiveDate>,
     due_at: Option<DateTime<Utc>>,
@@ -253,7 +253,7 @@ struct TaskScan {
 }
 
 impl TaskScan {
-    fn into_scan_row(self, completed: Vec<super::tasks::Occurrence>) -> ScanRow {
+    fn into_scan_row(self, replaced: Vec<super::tasks::Occurrence>) -> ScanRow {
         ScanRow {
             kind: ScanKind::Task,
             subject_id: self.subject_id,
@@ -280,29 +280,18 @@ impl TaskScan {
             exdate: self.exdate,
             tzid: self.tzid,
             floating: self.floating,
-            completed_occurrences: completed,
+            replaced_occurrences: replaced,
         }
     }
 }
 
-/// Completed occurrences (RECURRENCE-ID wall clock, like `next_open`) of a
-/// task series: the master's, or the row's own when it is an override.
-async fn completed_task_occurrences(
-    pool: &PgPool,
-    task: &TaskScan,
-) -> Vec<super::tasks::Occurrence> {
-    let master = task.master_task_id.unwrap_or(task.subject_id);
-    super::tasks::list_overrides(pool, master)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|o| o.status.as_deref() == Some("COMPLETED") || o.completed_at.is_some())
-        .filter_map(|o| match (o.recurrence_id, o.recurrence_id_date) {
-            (Some(at), _) => Some(super::tasks::Occurrence::Timed(at)),
-            (None, Some(d)) => Some(super::tasks::Occurrence::AllDay(d)),
-            (None, None) => None,
-        })
-        .collect()
+/// An override's RECURRENCE-ID: wall clock, or date for all-day series.
+fn occurrence(
+    at: Option<chrono::NaiveDateTime>,
+    date: Option<NaiveDate>,
+) -> Option<super::tasks::Occurrence> {
+    at.map(super::tasks::Occurrence::Timed)
+        .or_else(|| date.map(super::tasks::Occurrence::AllDay))
 }
 
 /// Claims the alarms due for evaluation by `horizon`, marking them 'infinity'
@@ -377,11 +366,19 @@ pub async fn list_scannable_alarms(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Sc
     .fetch_all(pool)
     .await?;
     let mut rows: Vec<ScanRow> = events.into_iter().map(EventScan::into_scan_row).collect();
+    for row in rows.iter_mut().filter(|r| r.rrule.is_some()) {
+        // A failed lookup errors the scan: guessing would remind at the old time.
+        row.replaced_occurrences = crate::list_exceptions(pool, &[row.subject_id])
+            .await?
+            .iter()
+            .filter_map(|e| occurrence(e.recurrence_id, e.recurrence_id_date))
+            .collect();
+    }
     let tasks: Vec<TaskScan> = sqlx::query_as(
         "SELECT ta.id AS alarm_id, ta.action, ta.related, ta.offset_interval, ta.trigger_at,
                 ta.description AS alarm_description, ta.summary AS alarm_summary,
                 ta.recipient_emails, ta.notify_channels, ta.created_at AS alarm_created_at,
-                t.id AS subject_id, t.calendar_id, t.summary, t.master_task_id,
+                t.id AS subject_id, t.calendar_id, t.summary,
                 t.starts_at, t.start_date, t.due_at, t.due_date,
                 t.rrule, t.rdate, t.exdate, t.tzid, t.floating
          FROM task_alarms ta
@@ -396,12 +393,16 @@ pub async fn list_scannable_alarms(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Sc
     .fetch_all(pool)
     .await?;
     for task in tasks {
-        let completed = if task.rrule.is_some() {
-            completed_task_occurrences(pool, &task).await
+        let replaced = if task.rrule.is_some() {
+            super::tasks::list_overrides(pool, task.subject_id)
+                .await?
+                .iter()
+                .filter_map(|o| occurrence(o.recurrence_id, o.recurrence_id_date))
+                .collect()
         } else {
             Vec::new()
         };
-        rows.push(task.into_scan_row(completed));
+        rows.push(task.into_scan_row(replaced));
     }
     Ok(rows)
 }
@@ -573,7 +574,7 @@ mod tests {
         assert_eq!(row.end, Some(DateOrDateTime::Timed(due)));
         // DTSTART absent: the START anchor falls back to DUE.
         assert_eq!(row.start, Some(DateOrDateTime::Timed(due)));
-        assert!(row.completed_occurrences.is_empty());
+        assert!(row.replaced_occurrences.is_empty());
 
         // Completing the task removes its alarms from the scan.
         crate::tasks::complete_task(&pool, task.id, None, f.user)
@@ -653,6 +654,64 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn recurring_event_alarm_leaves_moved_occurrences_to_their_override() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let f = fixture(&pool).await;
+        let (master, alarm) = (Uuid::new_v4(), Uuid::new_v4());
+        let original = (Utc::now() + chrono::Duration::days(1))
+            .trunc_subsecs(6)
+            .naive_utc();
+        sqlx::query(
+            "INSERT INTO events (id, calendar_id, uid, starts_at, ends_at, rrule, organizer_email)
+             VALUES ($1, $2, $3, now(), now(), 'FREQ=DAILY', 'o@alarms.test')",
+        )
+        .bind(master)
+        .bind(f.calendar)
+        .bind(master.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO event_alarms (id, event_id, action, offset_interval, next_scan_at)
+             VALUES ($1, $2, 'DISPLAY', '-15 minutes', now() + interval '1 day')",
+        )
+        .bind(alarm)
+        .bind(master)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, calendar_id, uid, master_event_id, recurrence_id,
+                                 starts_at, ends_at, organizer_email)
+             VALUES ($1, $2, $3, $4, $5, now(), now(), 'o@alarms.test')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(f.calendar)
+        .bind(master.to_string())
+        .bind(master)
+        .bind(original)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let rows = list_scannable_alarms(&pool, &[alarm]).await.unwrap();
+        assert_eq!(
+            rows[0].replaced_occurrences,
+            vec![crate::tasks::Occurrence::Timed(original)]
+        );
+        // The new override changes what the master fires: due again.
+        let reset: bool =
+            sqlx::query_scalar("SELECT next_scan_at = '-infinity' FROM event_alarms WHERE id = $1")
+                .bind(alarm)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(reset);
+    }
+
     async fn scan_all(pool: &sqlx::PgPool) -> Vec<ScanRow> {
         let ids: Vec<Uuid> =
             sqlx::query_scalar("SELECT id FROM event_alarms UNION ALL SELECT id FROM task_alarms")
@@ -695,7 +754,7 @@ mod tests {
             .iter()
             .find(|r| r.subject_id == master.id)
             .expect("live recurring master still scans");
-        assert_eq!(row.completed_occurrences, vec![first]);
+        assert_eq!(row.replaced_occurrences, vec![first]);
     }
 
     #[tokio::test]
