@@ -305,14 +305,62 @@ async fn completed_task_occurrences(
         .collect()
 }
 
-/// Every alarm on a live (non-deleted) event or task, as a union of `ScanRow`
-/// (design §6). Masters and RECURRENCE-ID overrides alike are returned —
+/// Claims the alarms due for evaluation by `horizon`, marking them 'infinity'
+/// until [`finish_alarm_scan`] reschedules them. A claim left by a crashed or
+/// failed scan is picked up again.
+pub async fn claim_due_alarms(pool: &PgPool, horizon: DateTime<Utc>) -> Result<Vec<Uuid>, DbError> {
+    let mut ids = Vec::new();
+    for table in ["event_alarms", "task_alarms"] {
+        let claimed: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "UPDATE {table} SET next_scan_at = 'infinity'
+             WHERE next_scan_at <= $1 OR next_scan_at = 'infinity'
+             RETURNING id"
+        ))
+        .bind(horizon)
+        .fetch_all(pool)
+        .await?;
+        ids.extend(claimed);
+    }
+    Ok(ids)
+}
+
+/// Reschedules claimed alarms: those in `next` at their own instant, the rest
+/// at `idle`. An alarm reset by an edit during the scan is no longer claimed
+/// and stays due.
+pub async fn finish_alarm_scan(
+    pool: &PgPool,
+    next: &[(Uuid, DateTime<Utc>)],
+    idle: DateTime<Utc>,
+) -> Result<(), DbError> {
+    let (ids, ats): (Vec<Uuid>, Vec<DateTime<Utc>>) = next.iter().copied().unzip();
+    for table in ["event_alarms", "task_alarms"] {
+        sqlx::query(&format!(
+            "UPDATE {table} a SET next_scan_at = n.at
+             FROM unnest($1::uuid[], $2::timestamptz[]) AS n(id, at)
+             WHERE a.id = n.id AND a.next_scan_at = 'infinity'"
+        ))
+        .bind(&ids)
+        .bind(&ats)
+        .execute(pool)
+        .await?;
+        sqlx::query(&format!(
+            "UPDATE {table} SET next_scan_at = $1 WHERE next_scan_at = 'infinity'"
+        ))
+        .bind(idle)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// The given alarms that sit on a live (non-deleted) event or task, as a union
+/// of `ScanRow` (design §6). Masters and RECURRENCE-ID overrides alike are returned —
 /// override rows own their alarms, and the scan anchors their triggers on the
 /// override's own times. All-day subjects are included; the worker maps their
 /// date to a midnight instant in the subject's timezone. Tasks with STATUS
 /// COMPLETED/CANCELLED (including completed recurring overrides) are excluded;
 /// absolute triggers always survive that on a live task.
-pub async fn list_scannable_alarms(pool: &PgPool) -> Result<Vec<ScanRow>, DbError> {
+pub async fn list_scannable_alarms(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<ScanRow>, DbError> {
     let events: Vec<EventScan> = sqlx::query_as(
         "SELECT a.id AS alarm_id, a.action, a.related, a.offset_interval, a.trigger_at,
                 a.description AS alarm_description, a.summary AS alarm_summary,
@@ -322,8 +370,10 @@ pub async fn list_scannable_alarms(pool: &PgPool) -> Result<Vec<ScanRow>, DbErro
                 e.rrule, e.rdate, e.exdate, e.tzid, e.floating
          FROM event_alarms a
          JOIN events e ON e.id = a.event_id AND e.deleted_at IS NULL
-         JOIN calendars c ON c.id = e.calendar_id AND c.deleted_at IS NULL",
+         JOIN calendars c ON c.id = e.calendar_id AND c.deleted_at IS NULL
+         WHERE a.id = ANY($1)",
     )
+    .bind(ids)
     .fetch_all(pool)
     .await?;
     let mut rows: Vec<ScanRow> = events.into_iter().map(EventScan::into_scan_row).collect();
@@ -339,8 +389,10 @@ pub async fn list_scannable_alarms(pool: &PgPool) -> Result<Vec<ScanRow>, DbErro
            AND t.status IS DISTINCT FROM 'COMPLETED'
            AND t.status IS DISTINCT FROM 'CANCELLED'
            AND t.completed_at IS NULL
-         JOIN calendars c ON c.id = t.calendar_id AND c.deleted_at IS NULL",
+         JOIN calendars c ON c.id = t.calendar_id AND c.deleted_at IS NULL
+         WHERE ta.id = ANY($1)",
     )
+    .bind(ids)
     .fetch_all(pool)
     .await?;
     for task in tasks {
@@ -510,7 +562,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = list_scannable_alarms(&pool).await.unwrap();
+        let rows = scan_all(&pool).await;
         let row = rows
             .iter()
             .find(|r| r.subject_id == task.id)
@@ -527,8 +579,87 @@ mod tests {
         crate::tasks::complete_task(&pool, task.id, None, f.user)
             .await
             .unwrap();
-        let rows = list_scannable_alarms(&pool).await.unwrap();
+        let rows = scan_all(&pool).await;
         assert!(rows.iter().all(|r| r.subject_id != task.id));
+    }
+
+    #[tokio::test]
+    async fn scanned_alarm_rests_until_its_subject_changes() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let f = fixture(&pool).await;
+        let (task, _) = crate::tasks::create_task(
+            &pool,
+            f.calendar,
+            f.user,
+            &[],
+            &[display_alarm(Some("END"), 0)],
+            &crate::tasks::NewTaskData {
+                uid: Uuid::new_v4().to_string(),
+                due_at: Some(Utc::now() + chrono::Duration::days(30)),
+                summary: "later".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let alarm: Uuid = sqlx::query_scalar("SELECT id FROM task_alarms WHERE task_id = $1")
+            .bind(task.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let horizon = Utc::now() + chrono::Duration::minutes(3);
+        let idle = horizon + chrono::Duration::days(1);
+
+        assert!(
+            claim_due_alarms(&pool, horizon)
+                .await
+                .unwrap()
+                .contains(&alarm)
+        );
+        finish_alarm_scan(&pool, &[], idle).await.unwrap();
+        assert!(
+            !claim_due_alarms(&pool, horizon)
+                .await
+                .unwrap()
+                .contains(&alarm)
+        );
+
+        sqlx::query("UPDATE tasks SET due_at = now() WHERE id = $1")
+            .bind(task.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            claim_due_alarms(&pool, horizon)
+                .await
+                .unwrap()
+                .contains(&alarm)
+        );
+
+        // An edit that lands mid-scan must survive the scan's reschedule.
+        sqlx::query("UPDATE tasks SET summary = 'moved' WHERE id = $1")
+            .bind(task.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        finish_alarm_scan(&pool, &[], idle).await.unwrap();
+        assert!(
+            claim_due_alarms(&pool, horizon)
+                .await
+                .unwrap()
+                .contains(&alarm)
+        );
+    }
+
+    async fn scan_all(pool: &sqlx::PgPool) -> Vec<ScanRow> {
+        let ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM event_alarms UNION ALL SELECT id FROM task_alarms")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        list_scannable_alarms(pool, &ids).await.unwrap()
     }
 
     #[tokio::test]
@@ -559,7 +690,7 @@ mod tests {
         crate::tasks::complete_task(&pool, master.id, Some(first), f.user)
             .await
             .unwrap();
-        let rows = list_scannable_alarms(&pool).await.unwrap();
+        let rows = scan_all(&pool).await;
         let row = rows
             .iter()
             .find(|r| r.subject_id == master.id)
@@ -589,7 +720,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = list_scannable_alarms(&pool).await.unwrap();
+        let rows = scan_all(&pool).await;
         let row = rows.iter().find(|r| r.subject_id == task.id).unwrap();
         assert_eq!(row.end, Some(DateOrDateTime::AllDay(due)));
         // No tzid: the worker maps the date to UTC midnight (floating as if UTC).

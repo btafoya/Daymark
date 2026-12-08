@@ -628,20 +628,26 @@ async fn sync_collection(
         .bind(&calendar_ids)
         .fetch_one(&mut *tx)
         .await?;
-        // calendar_objects resolves kind and href for all three component
-        // kinds (ADR-015 D5); class comes from the owning table so share
-        // principals keep their PUBLIC-only filter across kinds.
+        // Kind and href mirror the calendar_objects view (ADR-015 D5), but
+        // joined per table: the view's UNION ALL cannot take the id join and
+        // scanned every object on the server for each sync. Class comes from
+        // the owning table so share principals keep their PUBLIC-only filter.
         let rows = sqlx::query_as::<_, ChangeRow>(
-            "SELECT cl.seq, cl.resource_id, cl.operation, o.etag, o.deleted_at,
+            "SELECT cl.seq, cl.resource_id, cl.operation,
+                    COALESCE(e.etag, m.etag, j.etag) AS etag,
+                    COALESCE(e.deleted_at, m.deleted_at, j.deleted_at) AS deleted_at,
                     COALESCE(e.class, t.class, j.class) AS class,
-                    COALESCE(o.kind, '') AS kind,
-                    COALESCE(o.href, cl.resource_id::text || '.ics') AS href, c.slug AS slug,
-                    c.id AS calendar_id
+                    CASE WHEN e.id IS NOT NULL THEN 'VEVENT'
+                         WHEN m.id IS NOT NULL THEN 'VTODO'
+                         WHEN j.id IS NOT NULL THEN 'VJOURNAL'
+                         ELSE '' END AS kind,
+                    COALESCE(e.href, m.href, j.href, cl.resource_id::text || '.ics') AS href,
+                    c.slug AS slug, c.id AS calendar_id
              FROM change_log cl
              JOIN calendars c ON c.id = cl.calendar_id
-             LEFT JOIN calendar_objects o ON o.id = cl.resource_id
              LEFT JOIN events e ON e.id = cl.resource_id
              LEFT JOIN tasks t ON t.id = cl.resource_id
+             LEFT JOIN tasks m ON m.id = cl.resource_id AND m.master_task_id IS NULL
              LEFT JOIN journals j ON j.id = cl.resource_id
              WHERE cl.calendar_id = ANY($1) AND cl.seq > $2
              ORDER BY cl.seq",

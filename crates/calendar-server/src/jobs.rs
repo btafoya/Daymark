@@ -410,6 +410,26 @@ async fn retention_purge(pool: &sqlx::PgPool, days: i64) -> Result<(), String> {
         "DELETE FROM sessions WHERE expires_at < now() - interval '7 days'".to_string(),
         "DELETE FROM notifications WHERE read_at IS NOT NULL AND created_at < now() - interval '30 days'"
             .to_string(),
+        format!(
+            "DELETE FROM webhook_deliveries
+             WHERE status <> 'pending' AND created_at < now() - interval '{days} days'"
+        ),
+        // The newest outbound row per (subject, attendee, method) is state:
+        // who was invited or cancelled, and at which sequence. Keep it.
+        format!(
+            "DELETE FROM schedule_messages m
+             WHERE m.created_at < now() - interval '{days} days'
+               AND (m.direction = 'inbound' OR (m.status <> 'pending' AND EXISTS (
+                    SELECT 1 FROM schedule_messages n
+                    WHERE COALESCE(n.event_id, n.task_id) = COALESCE(m.event_id, m.task_id)
+                      AND n.attendee_email = m.attendee_email AND n.method = m.method
+                      AND n.direction = m.direction AND n.sequence > m.sequence)))"
+        ),
+        // Locations are append-only; sweep the ones no event points at. The
+        // day of grace covers a row created just before its event.
+        "DELETE FROM locations l WHERE l.created_at < now() - interval '1 day'
+           AND NOT EXISTS (SELECT 1 FROM events e WHERE e.location_id = l.id)"
+            .to_string(),
     ] {
         sqlx::query(&query)
             .execute(pool)
@@ -705,10 +725,16 @@ async fn alarm_scan(
     let now = Utc::now();
     let lookback = now - Duration::minutes(2); // cover a stalled worker
     let horizon = now + Duration::minutes(3);
-    let rows = alarms::list_scannable_alarms(pool)
+    // Alarms with nothing coming up are looked at again a day later.
+    let idle = horizon + Duration::days(1);
+    prune_stale_pending(pool, now, horizon).await?;
+    let due = alarms::claim_due_alarms(pool, horizon)
         .await
         .map_err(|e| e.to_string())?;
-    prune_stale_pending(pool, &rows, now, horizon).await?;
+    let rows = alarms::list_scannable_alarms(pool, &due)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut next: Vec<(Uuid, DateTime<Utc>)> = Vec::new();
 
     // Group alarm rows by subject so a recurring master expands once.
     let mut by_subject: std::collections::HashMap<(alarms::ScanKind, Uuid), Vec<&alarms::ScanRow>> =
@@ -743,7 +769,12 @@ async fn alarm_scan(
                     resolver
                 }
             };
-            for trigger in alarm_triggers(scan, &resolver, lookback, horizon) {
+            let triggers = alarm_triggers(scan, &resolver, lookback, idle);
+            // Stays due until the trigger passes, so a failed insert retries.
+            if let Some(at) = triggers.iter().filter(|t| **t > now && **t < idle).min() {
+                next.push((scan.alarm.id, *at));
+            }
+            for trigger in triggers {
                 if trigger < lookback || trigger > horizon {
                     continue;
                 }
@@ -956,7 +987,9 @@ async fn alarm_scan(
             }
         }
     }
-    Ok(())
+    alarms::finish_alarm_scan(pool, &next, idle)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Alarm trigger instants for one scan row. Absolute triggers pass through;
@@ -993,8 +1026,10 @@ fn alarm_triggers(
             scan.rrule.as_deref(),
             &parse_points(&scan.rdate),
             &parse_points(&scan.exdate),
-            lookback,
-            horizon,
+            // The window bounds triggers, not occurrences: shift by the offset.
+            // The extra day covers all-day edges; callers filter the triggers.
+            lookback - Duration::seconds(offset) - Duration::days(1),
+            horizon - Duration::seconds(offset) + Duration::days(1),
         )
         .unwrap_or_default()
     } else {
@@ -1072,7 +1107,6 @@ fn day_start_instant(
 /// stay.
 async fn prune_stale_pending(
     pool: &sqlx::PgPool,
-    live: &[alarms::ScanRow],
     now: DateTime<Utc>,
     horizon: DateTime<Utc>,
 ) -> Result<(), String> {
@@ -1096,6 +1130,10 @@ async fn prune_stale_pending(
     if pending.is_empty() {
         return Ok(());
     }
+    let ids: Vec<Uuid> = pending.iter().filter_map(|p| p.alarm_id).collect();
+    let live = alarms::list_scannable_alarms(pool, &ids)
+        .await
+        .map_err(|e| e.to_string())?;
     let live_by_id: std::collections::HashMap<Uuid, &alarms::ScanRow> =
         live.iter().map(|r| (r.alarm.id, r)).collect();
     // ponytail: 24h-wide comparison window; rows older than that have aged
@@ -1751,6 +1789,29 @@ mod tests {
     }
 
     #[test]
+    fn recurring_alarm_fires_inside_the_narrow_scan_window() {
+        // The worker's window is minutes wide, far narrower than the offset:
+        // the occurrence itself sits outside it.
+        let scan = scan_row(
+            event(
+                Some(timed("2026-01-15T10:00:00Z")),
+                None,
+                None,
+                Some("FREQ=DAILY;COUNT=2"),
+                None,
+            ),
+            -900,
+        );
+        let triggers = alarm_triggers(
+            &scan,
+            &resolver(),
+            timed("2026-01-16T09:43:00Z"),
+            timed("2026-01-16T09:48:00Z"),
+        );
+        assert!(triggers.contains(&timed("2026-01-16T09:45:00Z")));
+    }
+
+    #[test]
     fn absolute_trigger_passes_through() {
         let mut scan = scan_row(
             event(Some(timed("2026-01-15T10:00:00Z")), None, None, None, None),
@@ -1895,6 +1956,75 @@ mod tests {
         };
         execute(pool, &job, 30, None).await.unwrap();
         db::jobs::complete(pool, id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retention_purge_keeps_scheduling_state_and_used_locations() {
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let id = Uuid::new_v4();
+        let slug = id.simple().to_string();
+        let (orphan, used) = (Uuid::new_v4(), Uuid::new_v4());
+        for sql in [
+            "INSERT INTO tenants (id, slug, name) VALUES ($1, $2, $2)",
+            "INSERT INTO calendars (id, tenant_id, slug, name) VALUES ($1, $1, $2, $2)",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(&slug)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO locations (id, created_at)
+             VALUES ($1, now() - interval '9 days'), ($2, now() - interval '9 days')",
+        )
+        .bind(orphan)
+        .bind(used)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO events (id, calendar_id, uid, starts_at, ends_at, organizer_email, location_id)
+             VALUES ($1, $1, $2, now(), now(), 'o@purge.test', $3)",
+        )
+        .bind(id)
+        .bind(&slug)
+        .bind(used)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO schedule_messages
+                (id, event_id, attendee_email, method, direction, status, sequence, created_at)
+             SELECT gen_random_uuid(), $1, 'a@purge.test', 'REQUEST', 'outbound', 'sent', s,
+                    now() - interval '9 days'
+             FROM generate_series(0, 2) s",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        retention_purge(&pool, 7).await.unwrap();
+
+        let left: Vec<Option<i32>> =
+            sqlx::query_scalar("SELECT sequence FROM schedule_messages WHERE event_id = $1")
+                .bind(id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(left, vec![Some(2)]);
+        let locations: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM locations WHERE id IN ($1, $2)")
+                .bind(orphan)
+                .bind(used)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(locations, vec![used]);
     }
 
     #[tokio::test]

@@ -772,7 +772,7 @@ pub struct NewLocation {
 /// Locations are append-only: editing an event's location writes a new row
 /// rather than mutating a shared one, since a location may already be
 /// referenced by other events' history.
-/// ponytail: old rows are never purged; add a sweep if orphan growth matters.
+/// The retention purge sweeps rows no event references.
 pub async fn create_location(pool: &PgPool, loc: &NewLocation) -> Result<LocationRow, DbError> {
     sqlx::query_as::<_, LocationRow>(
         "INSERT INTO locations (

@@ -238,7 +238,7 @@ Configuration is environment-variable only — no config files, no CLI flags for
 | `WEBAUTHN_RP_ID` | no* | — | Effective domain for passkeys, e.g. `calendar.example.com` |
 | `WEBAUTHN_ORIGIN` | no* | — | Full origin browsers report, e.g. `https://calendar.example.com` |
 | `ATTACHMENT_MAX_BYTES` | no | `52428800` (50 MB) | Per-attachment size cap |
-| `RETENTION_DAYS` | no | `30` | Soft-deleted resources are purged after this many days |
+| `RETENTION_DAYS` | no | `30` | Soft-deleted resources, finished webhook deliveries and superseded scheduling messages are purged after this many days |
 | `AUDIT_RETENTION_DAYS` | no | `90` | Audit-log rows are purged after this many days |
 | `POSTMARK_INBOUND_SECRET` | required for inbound iMIP | — | Shared secret validating Postmark's inbound iMIP webhook; the webhook endpoint refuses all traffic (403) while this is unset |
 | `APP_PUBLIC_URL` | no | — | Public base URL (e.g. `https://calendar.example.com`) for the click-through link in reminder emails and Web Push payloads. No link is added when unset. |
