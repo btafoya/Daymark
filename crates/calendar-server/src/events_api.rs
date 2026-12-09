@@ -1132,9 +1132,15 @@ async fn expand_occurrences_json(
                 calendar_core::DateOrDateTime::Timed(at) => zone.to_local(at),
                 calendar_core::DateOrDateTime::AllDay(date) => date.and_hms_opt(0, 0, 0).unwrap(),
             };
-            let matched = exceptions
-                .iter()
-                .find(|ex| ex.master_event_id == Some(event.id) && ex.recurrence_id == Some(wall));
+            let matched = exceptions.iter().find(|ex| {
+                ex.master_event_id == Some(event.id)
+                    && match point {
+                        calendar_core::DateOrDateTime::Timed(_) => ex.recurrence_id == Some(wall),
+                        calendar_core::DateOrDateTime::AllDay(date) => {
+                            ex.recurrence_id_date == Some(date)
+                        }
+                    }
+            });
             // A cancelled override means the occurrence is off the calendar
             // unless the caller asked to see it (owner web grid, so it can be
             // re-opened); CalDAV still serves it as a STATUS:CANCELLED

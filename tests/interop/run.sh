@@ -793,6 +793,27 @@ moved = [r for r in rows if r['event']['summary'] == 'Series probe (moved)']
 assert len(moved) == 1, rows
 " || fail "the moved exception must survive the split (re-parented or kept)"
 
+step "All-day series: edited and cancelled occurrences overlay by date"
+AD_ID=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
+  -H 'content-type: application/json' -X POST "$BASE/api/calendars/$SER_CAL/events" \
+  -d '{"summary":"All-day probe","uid":"allday-probe@interop","all_day":true,"start_date":"2026-12-01","end_date":"2026-12-02","rrule":"FREQ=DAILY;COUNT=3"}' \
+  | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
+for BODY in \
+  '"summary":"All-day probe (edited)","recurrence_id_date":"2026-12-02","start_date":"2026-12-02","end_date":"2026-12-03"' \
+  '"summary":"All-day probe","status":"CANCELLED","recurrence_id_date":"2026-12-03","start_date":"2026-12-03","end_date":"2026-12-04"'; do
+  curl -sf -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
+    -H 'content-type: application/json' -X POST "$BASE/api/calendars/$SER_CAL/events" \
+    -d '{"uid":"allday-probe@interop","master_event_id":"'"$AD_ID"'","all_day":true,'"$BODY"'}' >/dev/null \
+    || fail "all-day exception create"
+done
+curl -s -b "$DATA/alice.jar" "$BASE/api/calendars/$SER_CAL/occurrences?from=2026-12-01T00:00:00Z&to=2026-12-10T00:00:00Z" \
+  | python3 -c "
+import json,sys
+rows = json.load(sys.stdin)
+got = sorted((r['occurrence']['date'], r['event']['summary'], r['is_exception']) for r in rows)
+assert got == [('2026-12-01', 'All-day probe', False), ('2026-12-02', 'All-day probe (edited)', True)], got
+" || fail "all-day exceptions must replace their own occurrence"
+
 # ============ 5. rules ============
 step "Rules: create, toggle enabled, list reflects it"
 RULE=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" -H 'content-type: application/json' \
