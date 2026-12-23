@@ -45,7 +45,7 @@ BASE="http://127.0.0.1:$PORT"
 APPKEY="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
 
 DATABASE_URL="$TEST_DB_URL" \
-BIND_ADDR="127.0.0.1:$PORT" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn \
+BIND_ADDR="127.0.0.1:$PORT" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn WEBHOOK_ALLOW_PRIVATE=1 \
   setsid "$BIN" serve >"$DATA/server.log" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 150); do
@@ -167,6 +167,15 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$DATA/alice.jar" -H "X-CSRF-To
   -H 'content-type: text/calendar' --data-binary @"$DATA/tasks.ics" \
   -X POST "$BASE/api/calendars/$ICS_CAL/import")
 [ "$CODE" = 400 ] || fail "VTODO-only import should 400, got $CODE"
+
+step "Subscription source_url rejects loopback/internal IP literals (SSRF guard)"
+for U in "http://127.0.0.1/x.ics" "http://0.0.0.1/x.ics" "http://[::ffff:7f00:1]/x.ics" \
+  "http://[::ffff:a9fe:a9fe]/x.ics" "http://169.254.169.254/x.ics" "http://100.64.0.1/x.ics"; do
+  CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
+    -H 'content-type: application/json' -X POST "$BASE/api/calendars" \
+    -d "{\"slug\":\"ssrf-probe\",\"name\":\"probe\",\"source_url\":\"$U\"}")
+  [ "$CODE" = 400 ] || fail "source_url $U should 400, got $CODE"
+done
 
 step "Subscribed calendar: read-only to import and CalDAV writes, owner can unsubscribe"
 SUB_CAL=$(curl -s -b "$DATA/alice.jar" -H "X-CSRF-Token: $(csrf alice)" \
@@ -1196,7 +1205,7 @@ for _ in $(seq 1 25); do
   sleep 0.2
 done
 DATABASE_URL="$TEST_DB_URL" \
-BIND_ADDR="127.0.0.1:$PORT" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn \
+BIND_ADDR="127.0.0.1:$PORT" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn WEBHOOK_ALLOW_PRIVATE=1 \
   setsid "$BIN" serve >>"$DATA/server.log" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 150); do curl -s -m 1 "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.2; done

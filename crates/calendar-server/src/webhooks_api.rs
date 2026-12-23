@@ -28,11 +28,14 @@ fn validate_triggers(events: &[String]) -> Result<(), AppError> {
 }
 
 fn validate_url(url: &str) -> Result<(), AppError> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        Ok(())
-    } else {
-        Err(AppError::BadRequest("url must be http(s)".into()))
+    let parsed = reqwest::Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .ok_or_else(|| AppError::BadRequest("url must be http(s)".into()))?;
+    if std::env::var("WEBHOOK_ALLOW_PRIVATE").is_ok_and(|v| v == "1") {
+        return Ok(());
     }
+    crate::ssrf::check_literal(&parsed).map_err(AppError::bad_request)
 }
 
 /// Encrypts a caller-supplied sign key; empty string clears it.

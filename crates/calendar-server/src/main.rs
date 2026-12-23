@@ -19,6 +19,7 @@ mod push_api;
 mod rules_api;
 mod scheduling;
 mod sharing_api;
+mod ssrf;
 mod tasks_api;
 mod webhooks_api;
 mod xml;

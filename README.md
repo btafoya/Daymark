@@ -244,6 +244,7 @@ Configuration is environment-variable only — no config files, no CLI flags for
 | `APP_PUBLIC_URL` | no | — | Public base URL (e.g. `https://calendar.example.com`) for the click-through link in reminder emails and Web Push payloads. No link is added when unset. |
 | `GOOGLE_MAPS_API_KEY` | no | — | Google Places API (New) key enabling place autocomplete in the web UI event form. Key stays server-side; browsers call the `/api/places/*` proxy. Without it, the location field is free text. |
 | `IMPORT_MAX_BYTES` | no | `10485760` (10 MB) | Cap on a single ICS import body and on a remote subscription fetch |
+| `WEBHOOK_ALLOW_PRIVATE` | no | unset | Set `1` to let webhook URLs target loopback/private/link-local addresses (LAN receivers). Off by default; ICS subscriptions can never target them |
 | `ICS_SYNC_INTERVAL_SECS` | no | `3600` | How often subscribed remote `.ics` calendars are re-fetched |
 
 \* `WEBAUTHN_RP_ID` and `WEBAUTHN_ORIGIN` must both be set to enable passkey login; otherwise it's disabled and every other auth method still works.

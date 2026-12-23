@@ -307,33 +307,45 @@ pub(crate) async fn send_delivery_once(
         db::webhooks::payload_json(delivery_id, webhook.id, event_id, trigger, event_view);
     let body = payload.to_string();
     let started = std::time::Instant::now();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut request = client
-        .post(&webhook.url)
-        .header("content-type", "application/json")
-        .header("user-agent", concat!("Daymark/", env!("CARGO_PKG_VERSION")))
-        .body(body.clone());
-    if let (Some(secret), Some(crypto)) = (&webhook.secret_encrypted, crypto)
-        && let Ok(key) = crypto.decrypt(secret)
-    {
-        request = request.header(
-            "X-Daymark-Signature",
-            db::webhooks::sign(body.as_bytes(), &key),
-        );
-    }
-    let result = request.send().await;
+    // Address vetting and DNS pinning; a blocked target is recorded as a failed
+    // delivery below. Private targets are an operator opt-in: admins often point
+    // webhooks at LAN services.
+    let allow_private = std::env::var("WEBHOOK_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
+    let client = match reqwest::Url::parse(&webhook.url) {
+        Ok(url) => {
+            crate::ssrf::guarded_client(&url, std::time::Duration::from_secs(10), allow_private)
+                .await
+                .map(|c| (c, url))
+        }
+        Err(_) => Err("invalid webhook URL".to_string()),
+    };
     // HTTP status for 2xx judgment; transport errors strip the target URL
     // (it may carry credentials) before being recorded.
-    let (outcome, transport_error) = match result {
-        Ok(response) => {
-            let code = response.status().as_u16() as i32;
-            let _ = response.text().await; // drain the connection
-            (Some(code), None)
+    let (outcome, transport_error) = match client {
+        Ok((client, url)) => {
+            let mut request = client
+                .post(url)
+                .header("content-type", "application/json")
+                .header("user-agent", concat!("Daymark/", env!("CARGO_PKG_VERSION")))
+                .body(body.clone());
+            if let (Some(secret), Some(crypto)) = (&webhook.secret_encrypted, crypto)
+                && let Ok(key) = crypto.decrypt(secret)
+            {
+                request = request.header(
+                    "X-Daymark-Signature",
+                    db::webhooks::sign(body.as_bytes(), &key),
+                );
+            }
+            match request.send().await {
+                Ok(response) => {
+                    let code = response.status().as_u16() as i32;
+                    let _ = response.text().await; // drain the connection
+                    (Some(code), None)
+                }
+                Err(e) => (None, Some(e.without_url().to_string())),
+            }
         }
-        Err(e) => (None, Some(e.without_url().to_string())),
+        Err(e) => (None, Some(e)),
     };
     let elapsed = started.elapsed().as_millis() as u64;
     let succeeded = outcome.is_some_and(|code| (200..300).contains(&code));
@@ -468,72 +480,27 @@ fn import_max_bytes() -> i64 {
 // last good data; the pass loop is the retry.
 
 async fn ics_sync(pool: &PgPool) -> Result<(), String> {
-    // Redirects are not followed: a 30x could aim the fetch at an internal
-    // address the resolver check never saw.
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
     let calendars = db::subscribed_calendars(pool)
         .await
         .map_err(|e| e.to_string())?;
     for cal in calendars {
-        if let Err(e) = sync_calendar(pool, &client, &cal).await {
+        if let Err(e) = sync_calendar(pool, &cal).await {
             tracing::warn!(calendar = %cal.id, error = %e, "ics_sync pass failed");
         }
     }
     Ok(())
 }
 
-/// True when an address must not be fetched as a subscription source:
-/// loopback, link-local, private ranges, unspecified. ponytail: resolved-IP
-/// check only (no TOCTOU DNS pinning); upgrade to a proxy or custom connector
-/// if a deployment actually needs one.
-fn ip_allowed(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast())
-        }
-        std::net::IpAddr::V6(v6) => {
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local())
-        }
-    }
-}
-
 /// One calendar's fetch-and-replace pass.
-async fn sync_calendar(
-    pool: &PgPool,
-    client: &reqwest::Client,
-    cal: &db::CalendarRow,
-) -> Result<(), String> {
+async fn sync_calendar(pool: &PgPool, cal: &db::CalendarRow) -> Result<(), String> {
     let source = cal.source_url.as_deref().unwrap_or_default();
     let url = reqwest::Url::parse(source).map_err(|_| format!("invalid source URL {source:?}"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err("source URL must be http or https".into());
     }
-    // Resolve and vet the target before connecting (no redirects followed).
-    let host = url.host_str().ok_or("source URL has no host")?;
-    let port = url.port_or_known_default().unwrap_or(80);
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| format!("resolving {host}: {e}"))?
-        .collect();
-    let Some(_) = addrs.first() else {
-        return Err(format!("remote host {host} did not resolve"));
-    };
-    if let Some(blocked) = addrs.iter().map(|a| a.ip()).find(|ip| !ip_allowed(*ip)) {
-        return Err(format!(
-            "remote host resolves to a blocked address ({blocked})"
-        ));
-    }
+    // Vetted addresses are pinned into the client; redirects are not followed.
+    let client =
+        crate::ssrf::guarded_client(&url, std::time::Duration::from_secs(30), false).await?;
     let mut request = client
         .get(url)
         .header("accept", "text/calendar")
@@ -1523,23 +1490,6 @@ fn parse_points(value: &serde_json::Value) -> Vec<DateOrDateTime> {
 mod tests {
     use super::*;
     use calendar_db::EventRow;
-
-    #[test]
-    fn subscription_fetch_blocks_private_targets() {
-        let p = |s: &str| ip_allowed(s.parse().unwrap());
-        assert!(p("93.184.216.34")); // public
-        assert!(p("2606:2800:220:1:248:1893:25c8:1946")); // public v6
-        assert!(!p("127.0.0.1"));
-        assert!(!p("10.1.2.3"));
-        assert!(!p("172.16.0.9"));
-        assert!(!p("192.168.1.1"));
-        assert!(!p("169.254.1.1"));
-        assert!(!p("0.0.0.0"));
-        assert!(!p("::1"));
-        assert!(!p("fe80::1"));
-        assert!(!p("fd00::1"));
-        assert!(!p("::"));
-    }
 
     fn resolver() -> calendar_core::recurrence::TzResolver {
         calendar_core::recurrence::TzResolver::default()

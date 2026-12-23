@@ -125,6 +125,7 @@ fn normalize_source(source_url: Option<&str>) -> Result<Option<String>, AppError
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(AppError::bad_request("source URL must be http or https"));
     }
+    crate::ssrf::check_literal(&parsed).map_err(AppError::bad_request)?;
     Ok(Some(url.to_string()))
 }
 
