@@ -59,7 +59,7 @@ pub(crate) async fn entry(
     let (parts, body) = request.into_parts();
     let bytes = match read_dav_body(&parts, body).await {
         Ok(bytes) => bytes,
-        Err(response) => return response,
+        Err(rejection) => return rejection.into_response(),
     };
 
     // A PUT may only carry components its collection allows (RFC 4791
@@ -326,7 +326,7 @@ pub(crate) async fn entry_carddav(
     let (parts, body) = request.into_parts();
     let bytes = match read_dav_body(&parts, body).await {
         Ok(bytes) => bytes,
-        Err(response) => return response,
+        Err(rejection) => return rejection.into_response(),
     };
 
     if method == axum::http::Method::from_bytes(b"REPORT").unwrap() {
@@ -1800,7 +1800,7 @@ fn dav_max_bytes() -> usize {
 async fn read_dav_body(
     parts: &axum::http::request::Parts,
     body: Body,
-) -> Result<axum::body::Bytes, axum::response::Response> {
+) -> Result<axum::body::Bytes, (StatusCode, &'static str)> {
     let cap = dav_max_bytes();
     let declared = parts
         .headers
@@ -1808,11 +1808,11 @@ async fn read_dav_body(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > cap) {
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response());
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
     }
     axum::body::to_bytes(body, cap)
         .await
-        .map_err(|_| (StatusCode::BAD_REQUEST, "bad request").into_response())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "bad request"))
 }
 
 fn unauthorized_basic() -> axum::response::Response {
