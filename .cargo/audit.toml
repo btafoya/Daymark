@@ -1,0 +1,14 @@
+# Advisories reviewed and accepted; everything else fails `cargo audit`.
+[advisories]
+ignore = [
+    # Marvin timing attack in rsa 0.7.2, reached only through web-push ->
+    # jwt-simple; no patched release exists upstream. Revisit on a web-push bump.
+    # (rsa 0.9.10 in Cargo.lock is not compiled.)
+    "RUSTSEC-2023-0071",
+    # crypto-bigint timing variability, same web-push -> jwt-simple chain;
+    # needs an upstream release.
+    "RUSTSEC-2026-0387",
+    # libsqlite3-sys appears in Cargo.lock through sqlx's optional sqlite backend
+    # but is not compiled (`cargo tree -i libsqlite3-sys` is empty).
+    "RUSTSEC-2026-0459",
+]

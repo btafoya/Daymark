@@ -245,6 +245,10 @@ Configuration is environment-variable only — no config files, no CLI flags for
 | `GOOGLE_MAPS_API_KEY` | no | — | Google Places API (New) key enabling place autocomplete in the web UI event form. Key stays server-side; browsers call the `/api/places/*` proxy. Without it, the location field is free text. |
 | `IMPORT_MAX_BYTES` | no | `10485760` (10 MB) | Cap on a single ICS import body and on a remote subscription fetch |
 | `WEBHOOK_ALLOW_PRIVATE` | no | unset | Set `1` to let webhook URLs target loopback/private/link-local addresses (LAN receivers). Off by default; ICS subscriptions can never target them |
+| `ALLOW_REGISTRATION` | no | unset (closed) | Set `1` to let anyone create an account via `POST /api/auth/register`. Closed by default; admins create users from the Admin page or `create-admin` |
+| `TRUST_PROXY_HEADERS` | no | unset | Set `1` behind a reverse proxy that appends the client address to `X-Forwarded-For`; the last hop is then used to key login lockouts per client instead of per proxy |
+| `SESSION_COOKIE_SECURE` | no | on when `APP_PUBLIC_URL` is `https://` | `1` forces the `Secure` cookie flag (and HSTS), `0` forces it off |
+| `DAV_MAX_BYTES` | no | `67108864` (64 MiB) | Request-body cap on CalDAV/CardDAV; larger requests get 413 |
 | `ICS_SYNC_INTERVAL_SECS` | no | `3600` | How often subscribed remote `.ics` calendars are re-fetched |
 
 \* `WEBAUTHN_RP_ID` and `WEBAUTHN_ORIGIN` must both be set to enable passkey login; otherwise it's disabled and every other auth method still works.
@@ -263,8 +267,9 @@ calendar-server migrate
 # verify configuration and DB connectivity
 calendar-server check
 
-# export a portable JSON backup (attachments included) to stdout
-calendar-server backup > backup.json
+# export a portable JSON backup (attachments included) to stdout. It holds
+# password hashes and encrypted secrets: write it with `umask 077` and keep it private
+(umask 077; calendar-server backup > backup.json)
 
 # restore into an empty, migrated database
 calendar-server restore backup.json
@@ -290,7 +295,7 @@ Open `http://<BIND_ADDR>/` (redirects to `/login` if unauthenticated). Register 
 - **Providers** (nav bar) — configure Postmark, SMTP, Twilio, or Web Push (VAPID) credentials, edit them later, and send a test message from any row. Postmark's MessageStream is configurable and defaults to `outbound`; Web Push key pairs are generated for you on first save.
 - **Admin** (nav bar, visible only to `is_admin` users) — list accounts, create users, promote/demote admin status, enable/disable accounts.
 
-Self-registration never sets `is_admin` — it's required for the Admin page and the audit log endpoint. Create the first admin via the CLI (see [Running](#running)); every admin after that can be promoted from the Admin page itself.
+Self-registration is closed unless `ALLOW_REGISTRATION=1`, and it never sets `is_admin` — it's required for the Admin page and the audit log endpoint. Create the first admin via the CLI (see [Running](#running)); every admin after that can be promoted from the Admin page itself.
 
 ### CalDAV clients
 

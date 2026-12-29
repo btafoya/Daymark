@@ -677,6 +677,13 @@ async fn put_photo(
     if book.owner_user_id != auth.user.id {
         return Err(AppError::Forbidden);
     }
+    // Served back with this type, so only inert raster formats (no SVG/HTML).
+    if !["image/jpeg", "image/png", "image/gif", "image/webp"].contains(&body.content_type.as_str())
+    {
+        return Err(AppError::bad_request(
+            "photo content_type must be image/jpeg, image/png, image/gif or image/webp",
+        ));
+    }
     let data = base64::engine::general_purpose::STANDARD
         .decode(&body.data)
         .map_err(|_| AppError::bad_request("data is not valid base64"))?;

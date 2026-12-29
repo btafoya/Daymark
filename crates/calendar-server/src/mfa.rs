@@ -95,7 +95,9 @@ async fn totp_verify(
     let secret = crypto
         .decrypt(&row.secret_encrypted)
         .map_err(|e| AppError::internal(e.to_string()))?;
-    if !calendar_auth::totp::verify(&secret, &body.code) {
+    let step =
+        calendar_auth::totp::verify_step(&secret, &body.code).ok_or_else(AppError::unauthorized)?;
+    if !db::auth_ext::claim_totp_step(&pool, auth.user.id, step).await? {
         return Err(AppError::unauthorized());
     }
     // Eight one-time recovery codes, shown once, stored hashed.
@@ -199,6 +201,9 @@ pub(crate) enum Ceremony {
     Discoverable(DiscoverableAuthentication),
 }
 
+const PASSKEY_PRUNE_AT: usize = 256;
+const PASSKEY_MAX_PENDING: usize = 10_000;
+
 pub struct PasskeyStore {
     pub webauthn: PasskeyManager,
     state: Mutex<std::collections::HashMap<Uuid, (Ceremony, chrono::DateTime<Utc>)>>,
@@ -215,14 +220,25 @@ impl PasskeyStore {
     fn insert(&self, ceremony: Ceremony) -> Uuid {
         let id = Uuid::new_v4();
         let mut map = self.lock();
-        let cutoff = Utc::now() - chrono::Duration::minutes(10);
-        map.retain(|_, (_, at)| *at > cutoff);
+        // Unauthenticated login starts land here, so bound both the memory and
+        // the per-insert scan: expire only once the map is non-trivial, and
+        // past the hard cap drop the oldest pending ceremony.
+        if map.len() >= PASSKEY_PRUNE_AT {
+            let cutoff = Utc::now() - chrono::Duration::minutes(10);
+            map.retain(|_, (_, at)| *at > cutoff);
+        }
+        if map.len() >= PASSKEY_MAX_PENDING
+            && let Some(oldest) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
         map.insert(id, (ceremony, Utc::now()));
         id
     }
 
     fn take(&self, id: Uuid) -> Option<Ceremony> {
-        self.lock().remove(&id).map(|(c, _)| c)
+        let (ceremony, at) = self.lock().remove(&id)?;
+        (at > Utc::now() - chrono::Duration::minutes(10)).then_some(ceremony)
     }
 
     fn lock(

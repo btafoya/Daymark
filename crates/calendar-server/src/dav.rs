@@ -57,9 +57,9 @@ pub(crate) async fn entry(
     };
 
     let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, 256 * 1024 * 1024).await {
+    let bytes = match read_dav_body(&parts, body).await {
         Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::BAD_REQUEST, "bad request").into_response(),
+        Err(response) => return response,
     };
 
     // A PUT may only carry components its collection allows (RFC 4791
@@ -324,9 +324,9 @@ pub(crate) async fn entry_carddav(
     };
 
     let (parts, body) = request.into_parts();
-    let bytes = match axum::body::to_bytes(body, 32 * 1024 * 1024).await {
+    let bytes = match read_dav_body(&parts, body).await {
         Ok(bytes) => bytes,
-        Err(_) => return (StatusCode::BAD_REQUEST, "bad request").into_response(),
+        Err(response) => return response,
     };
 
     if method == axum::http::Method::from_bytes(b"REPORT").unwrap() {
@@ -1784,6 +1784,35 @@ fn forbidden() -> axum::response::Response {
 
 fn internal(msg: &str) -> axum::response::Response {
     (StatusCode::INTERNAL_SERVER_ERROR, msg.to_string()).into_response()
+}
+
+/// Request-body cap for DAV mounts (DAV_MAX_BYTES, default 64 MiB: above the
+/// 50 MiB attachment default so an ICS carrying one still fits). The body is
+/// buffered, so the cap is also the per-request memory ceiling.
+fn dav_max_bytes() -> usize {
+    std::env::var("DAV_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64 * 1024 * 1024)
+}
+
+/// Buffers a DAV request body within the cap; 413 when it is over.
+async fn read_dav_body(
+    parts: &axum::http::request::Parts,
+    body: Body,
+) -> Result<axum::body::Bytes, axum::response::Response> {
+    let cap = dav_max_bytes();
+    let declared = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > cap) {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large").into_response());
+    }
+    axum::body::to_bytes(body, cap)
+        .await
+        .map_err(|_| (StatusCode::BAD_REQUEST, "bad request").into_response())
 }
 
 fn unauthorized_basic() -> axum::response::Response {

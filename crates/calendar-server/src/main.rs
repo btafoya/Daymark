@@ -292,6 +292,40 @@ fn security_headers() -> tower_http::set_header::SetResponseHeaderLayer<axum::ht
     )
 }
 
+/// No inline scripts anywhere (login and API-docs bootstraps are assets), so a
+/// sanitizer bypass cannot run injected script. Inline styles stay allowed: the
+/// UI and the rich-text editor set style attributes.
+fn content_security_policy()
+-> tower_http::set_header::SetResponseHeaderLayer<axum::http::HeaderValue> {
+    tower_http::set_header::SetResponseHeaderLayer::overriding(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
+             object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    )
+}
+
+fn referrer_policy() -> tower_http::set_header::SetResponseHeaderLayer<axum::http::HeaderValue> {
+    tower_http::set_header::SetResponseHeaderLayer::overriding(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("same-origin"),
+    )
+}
+
+/// HSTS only when the deployment is served over TLS (secure cookies on); sent
+/// over plain HTTP it would be ignored anyway, and a mistaken one is sticky.
+async fn hsts(mut response: axum::response::Response) -> axum::response::Response {
+    if crate::auth::cookie_secure() {
+        response.headers_mut().insert(
+            axum::http::header::STRICT_TRANSPORT_SECURITY,
+            axum::http::HeaderValue::from_static("max-age=31536000"),
+        );
+    }
+    response
+}
+
 fn frame_deny() -> tower_http::set_header::SetResponseHeaderLayer<axum::http::HeaderValue> {
     tower_http::set_header::SetResponseHeaderLayer::overriding(
         axum::http::header::X_FRAME_OPTIONS,
@@ -347,6 +381,9 @@ fn build_router(state: AppState) -> Router {
             audit::middleware,
         ))
         .layer(security_headers())
+        .layer(content_security_policy())
+        .layer(referrer_policy())
+        .layer(axum::middleware::map_response(hsts))
         .layer(frame_deny())
         .with_state(state);
     // Outermost, so requests the guards reject are captured too.
@@ -418,7 +455,12 @@ async fn serve(cfg: &Config) -> Result<()> {
         .await
         .with_context(|| format!("binding {}", cfg.bind_addr))?;
     tracing::info!("listening on {}", cfg.bind_addr);
-    axum::serve(listener, app).await.context("serving")
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .context("serving")
 }
 
 async fn run_migrate(cfg: &Config) -> Result<()> {

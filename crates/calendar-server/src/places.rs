@@ -151,6 +151,16 @@ async fn place_details(
     axum::extract::Path(place_id): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     resolve_auth(&pool, &headers).await?;
+    // The id is spliced into the upstream URL path: only plain tokens, so a
+    // caller cannot add path segments or a query to a request signed with our key.
+    if place_id.is_empty()
+        || place_id.len() > 256
+        || !place_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(AppError::bad_request("invalid place id"));
+    }
     let key = places_key(&config)?;
     let resp = places_client()
         .get(format!(

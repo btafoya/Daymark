@@ -49,13 +49,42 @@ fn totp_for(secret: &[u8], account: &str) -> TOTP {
 
 /// Verifies a user-supplied 6-digit code (±1 step window).
 pub fn verify(secret: &[u8], code: &str) -> bool {
+    matching_step(secret, code, now_secs()).is_some()
+}
+
+/// [`matching_step`] against the current time.
+pub fn verify_step(secret: &[u8], code: &str) -> Option<u64> {
+    matching_step(secret, code, now_secs())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The time step (`unix_time / 30`) a code matches within ±1 step of `now`,
+/// so callers can record it and refuse the same code a second time.
+pub fn matching_step(secret: &[u8], code: &str, now: u64) -> Option<u64> {
     let code = code.trim();
     if code.len() != TOTP_DIGITS || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    totp_for(secret, "verify")
-        .check_current(code)
-        .unwrap_or(false)
+    let totp = totp_for(secret, "verify");
+    let current = now / TOTP_STEP;
+    // Oldest first, so a code valid in two overlapping windows maps to the
+    // earliest step and a replay of it cannot slip into a later one.
+    [current.saturating_sub(1), current, current + 1]
+        .into_iter()
+        .find(|step| {
+            totp.generate(step * TOTP_STEP)
+                .as_bytes()
+                .iter()
+                .zip(code.as_bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+        })
 }
 
 #[cfg(test)]
@@ -73,6 +102,20 @@ mod tests {
         assert!(!verify(&t.secret, "1234567"));
         assert!(!verify(&t.secret, "abcdef"));
         assert!(!verify(&t.secret, ""));
+    }
+
+    #[test]
+    fn matching_step_reports_the_step_and_honours_the_window() {
+        let secret = b"12345678901234567890".to_vec();
+        let now = 1_700_000_010; // step 56_666_667
+        let step = now / TOTP_STEP;
+        let totp = totp_for(&secret, "x");
+        let at = |s: u64| totp.generate(s * TOTP_STEP);
+        assert_eq!(matching_step(&secret, &at(step), now), Some(step));
+        assert_eq!(matching_step(&secret, &at(step - 1), now), Some(step - 1));
+        assert_eq!(matching_step(&secret, &at(step + 1), now), Some(step + 1));
+        assert_eq!(matching_step(&secret, &at(step + 3), now), None);
+        assert_eq!(matching_step(&secret, "12345", now), None);
     }
 
     #[test]

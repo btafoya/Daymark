@@ -55,6 +55,20 @@ pub async fn confirm_totp(
     Ok(())
 }
 
+/// Marks a TOTP time step as spent. False when that step (or a later one) was
+/// already accepted, i.e. the code is a replay.
+pub async fn claim_totp_step(pool: &PgPool, user_id: Uuid, step: u64) -> Result<bool, DbError> {
+    let claimed = sqlx::query(
+        "UPDATE totp_secrets SET last_used_step = $2 WHERE user_id = $1 AND last_used_step < $2",
+    )
+    .bind(user_id)
+    .bind(step as i64)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(claimed == 1)
+}
+
 pub async fn delete_totp_secret(pool: &PgPool, user_id: Uuid) -> Result<(), DbError> {
     sqlx::query("DELETE FROM totp_secrets WHERE user_id = $1")
         .bind(user_id)

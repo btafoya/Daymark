@@ -174,6 +174,9 @@ async fn update_user(
         .execute(&pool)
         .await
         .map_err(|e| AppError::from(db::DbError::Sql(e)))?;
+        if disabled {
+            db::revoke_other_sessions(&pool, user_id, None).await?;
+        }
     }
     let user = db::find_user_by_id(&pool, user_id).await?;
     Ok(Json(admin_user_view(&user)))

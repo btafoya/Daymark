@@ -19,15 +19,19 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 // ============ login attempt limiting ============
-// No rate limiter exists elsewhere and the login/TOTP gate is brute-forceable
-// without one. In-memory per-username failure log: single-instance deployment
-// by design (see the notify dispatch claim), and a restart clearing the log
-// costs an attacker nothing — the next window re-arms.
-// ponytail: per-IP limiting needs ConnectInfo + X-Forwarded-For handling;
-// add when proxy header policy exists.
+// In-memory failure log keyed by (identity, client): single-instance
+// deployment by design, and a restart clearing the log costs an attacker
+// nothing. Keying on the client too means a stranger cannot lock the owner out
+// by failing logins for their name. The client is the TCP peer, or the last
+// X-Forwarded-For hop (the one our own proxy appended) when
+// TRUST_PROXY_HEADERS=1. Distributed guessing across many clients is not
+// stopped here; that needs a WAF or fail2ban in front.
 
 const LOGIN_WINDOW_SECS: u64 = 600;
 const LOGIN_MAX_FAILURES: usize = 10;
+/// Upper bound on tracked (identity, client) pairs; past it, new pairs are not
+/// tracked until old ones expire, so junk usernames cannot grow memory.
+const LOGIN_MAX_TRACKED: usize = 10_000;
 
 fn failure_log() -> &'static Mutex<HashMap<String, Vec<std::time::Instant>>> {
     static LOG: OnceLock<Mutex<HashMap<String, Vec<std::time::Instant>>>> = OnceLock::new();
@@ -39,33 +43,73 @@ fn prune(window: std::time::Duration, entries: &mut Vec<std::time::Instant>) {
     entries.retain(|at| now.duration_since(*at) < window);
 }
 
-/// The login gate: too many recent failures for this identity locks it out
-/// until the window drains. 10 guesses / 10 min keeps a 6-digit TOTP window
-/// (3 accepted codes) safe against online brute force.
-pub(crate) fn login_gate(username: &str) -> Result<(), AppError> {
-    let key = username.to_ascii_lowercase();
+fn window() -> std::time::Duration {
+    std::time::Duration::from_secs(LOGIN_WINDOW_SECS)
+}
+
+/// Limiter key for one login attempt: identity plus the client it came from.
+pub(crate) fn login_key(
+    identity: &str,
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> String {
+    let client = if std::env::var("TRUST_PROXY_HEADERS").is_ok_and(|v| v == "1") {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .map(|v| v.trim().to_string())
+    } else {
+        None
+    }
+    .or_else(|| peer.map(|p| p.ip().to_string()))
+    .unwrap_or_default();
+    format!("{}|{client}", identity.to_ascii_lowercase())
+}
+
+/// The login gate: too many recent failures for this key locks it out until
+/// the window drains. 10 guesses / 10 min keeps a 6-digit TOTP window
+/// (3 accepted codes) safe against online brute force from one client.
+pub(crate) fn login_gate(key: &str) -> Result<(), AppError> {
     let mut log = failure_log().lock().unwrap();
-    let entries = log.entry(key).or_default();
-    prune(std::time::Duration::from_secs(LOGIN_WINDOW_SECS), entries);
-    if entries.len() >= LOGIN_MAX_FAILURES {
-        return Err(AppError::Forbidden);
+    if let Some(entries) = log.get_mut(&key.to_ascii_lowercase()) {
+        prune(window(), entries);
+        if entries.len() >= LOGIN_MAX_FAILURES {
+            return Err(AppError::Forbidden);
+        }
     }
     Ok(())
 }
 
-pub(crate) fn record_login_failure(username: &str) {
-    let key = username.to_ascii_lowercase();
+pub(crate) fn record_login_failure(key: &str) {
+    let key = key.to_ascii_lowercase();
     let mut log = failure_log().lock().unwrap();
+    if log.len() >= LOGIN_MAX_TRACKED && !log.contains_key(&key) {
+        log.retain(|_, entries| {
+            prune(window(), entries);
+            !entries.is_empty()
+        });
+        if log.len() >= LOGIN_MAX_TRACKED {
+            return;
+        }
+    }
     let entries = log.entry(key).or_default();
-    prune(std::time::Duration::from_secs(LOGIN_WINDOW_SECS), entries);
+    prune(window(), entries);
     entries.push(std::time::Instant::now());
 }
 
-pub(crate) fn clear_login_failures(username: &str) {
+pub(crate) fn clear_login_failures(key: &str) {
     failure_log()
         .lock()
         .unwrap()
-        .remove(&username.to_ascii_lowercase());
+        .remove(&key.to_ascii_lowercase());
+}
+
+/// An Argon2 hash of nothing in particular, verified against when the account
+/// does not exist so unknown and known usernames cost the same time.
+fn dummy_password_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| calendar_auth::hash_password("daymark-dummy").unwrap_or_default())
 }
 
 /// Authenticated request identity: a live session (cookie) or an API token
@@ -111,6 +155,18 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         })
 }
 
+/// The owner of a credential, refused once an admin has disabled them — every
+/// credential type (session, token, app password) funnels through here.
+async fn live_user(pool: &PgPool, user_id: Uuid) -> Result<db::UserRow, AuthExtractError> {
+    let user = db::find_user_by_id(pool, user_id)
+        .await
+        .map_err(|_| AuthExtractError::Unauthorized)?;
+    if user.disabled_at.is_some() {
+        return Err(AuthExtractError::Unauthorized);
+    }
+    Ok(user)
+}
+
 /// Resolves the caller: session cookie first, then Bearer token, then
 /// CalDAV-style Basic auth over app passwords.
 pub(crate) async fn resolve_auth(
@@ -122,9 +178,7 @@ pub(crate) async fn resolve_auth(
         let session = db::find_live_session(pool, &hash)
             .await
             .map_err(|_| AuthExtractError::Unauthorized)?;
-        let user = db::find_user_by_id(pool, session.user_id)
-            .await
-            .map_err(|_| AuthExtractError::Unauthorized)?;
+        let user = live_user(pool, session.user_id).await?;
         return Ok(Auth {
             user,
             session: Some(session),
@@ -137,9 +191,7 @@ pub(crate) async fn resolve_auth(
         let token = db::find_live_api_token(pool, &calendar_auth::sha256(bearer.as_bytes()))
             .await
             .map_err(|_| AuthExtractError::Unauthorized)?;
-        let user = db::find_user_by_id(pool, token.user_id)
-            .await
-            .map_err(|_| AuthExtractError::Unauthorized)?;
+        let user = live_user(pool, token.user_id).await?;
         return Ok(Auth {
             user,
             session: None,
@@ -159,9 +211,7 @@ pub(crate) async fn resolve_auth(
             db::find_live_app_password(pool, &calendar_auth::sha256(password.as_bytes()))
                 .await
                 .map_err(|_| AuthExtractError::Unauthorized)?;
-        let user = db::find_user_by_id(pool, app_password.user_id)
-            .await
-            .map_err(|_| AuthExtractError::Unauthorized)?;
+        let user = live_user(pool, app_password.user_id).await?;
         if user.username != username
             || calendar_auth::verify_password(password, &app_password.password_hash).is_err()
         {
@@ -290,14 +340,19 @@ pub(crate) fn require_admin(auth: &Auth) -> Result<(), AppError> {
     }
 }
 
+/// Secure cookies (and HSTS): on when SESSION_COOKIE_SECURE=1, or unset while
+/// APP_PUBLIC_URL is https; SESSION_COOKIE_SECURE=0 forces off. Plain-HTTP dev
+/// (no https APP_PUBLIC_URL) keeps working.
+pub(crate) fn cookie_secure() -> bool {
+    match std::env::var("SESSION_COOKIE_SECURE").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => std::env::var("APP_PUBLIC_URL").is_ok_and(|u| u.starts_with("https://")),
+    }
+}
+
 pub(crate) fn set_session_cookie(response: &mut axum::response::Response, token: &str) {
-    // SESSION_COOKIE_SECURE=1 for TLS-terminated deployments; default off so
-    // plain-HTTP dev still works.
-    let secure = if std::env::var("SESSION_COOKIE_SECURE").is_ok_and(|v| v == "1") {
-        "; Secure"
-    } else {
-        ""
-    };
+    let secure = if cookie_secure() { "; Secure" } else { "" };
     response.headers_mut().insert(
         axum::http::header::SET_COOKIE,
         format!("session={token}; Path=/; HttpOnly; SameSite=Lax{secure}")
@@ -349,13 +404,15 @@ async fn verify_totp_gate(
     let secret = crypto
         .decrypt(&row.secret_encrypted)
         .map_err(|e| AppError::internal(e.to_string()))?;
-    match totp_code
+    let step = totp_code
         .as_deref()
-        .map(|code| calendar_auth::totp::verify(&secret, code))
-    {
-        Some(true) => Ok(()),
-        _ => Err(AppError::unauthorized()),
+        .and_then(|code| calendar_auth::totp::verify_step(&secret, code))
+        .ok_or_else(AppError::unauthorized)?;
+    // Single use: a step already accepted for this user is a replay.
+    if !db::auth_ext::claim_totp_step(pool, user.id, step).await? {
+        return Err(AppError::unauthorized());
     }
+    Ok(())
 }
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]
@@ -493,6 +550,12 @@ async fn register(
     State(AppState { pool, .. }): State<AppState>,
     Json(body): Json<RegisterBody>,
 ) -> Result<impl IntoResponse, AppError> {
+    // Closed unless the operator opts in: open signup on an internet-facing
+    // instance hands every stranger an authenticated account. Admins create
+    // users via the Admin page or the create-admin command.
+    if !std::env::var("ALLOW_REGISTRATION").is_ok_and(|v| v == "1") {
+        return Err(AppError::Forbidden);
+    }
     validate_username(&body.username).map_err(|e| AppError::bad_request(e.to_string()))?;
     calendar_core::validate_email(&body.email).map_err(|e| AppError::bad_request(e.to_string()))?;
     if body.password.len() < 8 {
@@ -544,18 +607,34 @@ async fn login(
         crypto,
         ..
     }): State<AppState>,
+    headers: HeaderMap,
+    peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(body): Json<LoginBody>,
 ) -> Result<impl IntoResponse, AppError> {
-    login_gate(&body.username_or_email)?;
-    let user = match db::find_user_by_email(&pool, &body.username_or_email).await {
+    let key = login_key(&body.username_or_email, &headers, peer.map(|p| p.0.0));
+    login_gate(&key)?;
+    let found = match db::find_user_by_email(&pool, &body.username_or_email).await {
         Ok(user) => Ok(user),
         Err(db::DbError::NotFound) => db::find_user_by_username(&pool, &body.username_or_email)
             .await
-            .map_err(|_| AppError::unauthorized()),
+            .map_err(|e| match e {
+                db::DbError::NotFound => AppError::unauthorized(),
+                other => other.into(),
+            }),
         Err(e) => Err(e.into()),
-    }?;
+    };
+    let user = match found {
+        Ok(user) => user,
+        Err(e) => {
+            // Same work and same bookkeeping as a wrong password, so neither
+            // timing nor lockout behaviour reveals whether the account exists.
+            let _ = calendar_auth::verify_password(&body.password, dummy_password_hash());
+            record_login_failure(&key);
+            return Err(e);
+        }
+    };
     if user.disabled_at.is_some() || user.password_hash.is_none() {
-        record_login_failure(&body.username_or_email);
+        record_login_failure(&key);
         audit::write(
             &pool,
             "system",
@@ -571,7 +650,7 @@ async fn login(
     if calendar_auth::verify_password(&body.password, user.password_hash.as_deref().unwrap())
         .is_err()
     {
-        record_login_failure(&body.username_or_email);
+        record_login_failure(&key);
         audit::write(
             &pool,
             "system",
@@ -592,8 +671,8 @@ async fn login(
         crypto.as_deref(),
     )
     .await
-    .inspect_err(|_| record_login_failure(&body.username_or_email))?;
-    clear_login_failures(&body.username_or_email);
+    .inspect_err(|_| record_login_failure(&key))?;
+    clear_login_failures(&key);
     calendar_db::delete_expired_sessions(&pool).await.ok(); // ponytail: lazy purge on login
 
     let secret = calendar_auth::generate_session_token();
@@ -992,6 +1071,36 @@ mod login_gate_tests {
         login_gate(&user).unwrap();
         record_login_failure(&user);
         login_gate(&user).unwrap();
+    }
+
+    #[test]
+    fn failures_are_per_client_and_checks_do_not_allocate() {
+        let user = format!("gate-client-{}", Uuid::new_v4());
+        let (mallory, owner) = (
+            format!("{user}|203.0.113.9"),
+            format!("{user}|198.51.100.7"),
+        );
+        login_gate(&mallory).unwrap();
+        assert!(!failure_log().lock().unwrap().contains_key(&mallory));
+        for _ in 0..LOGIN_MAX_FAILURES {
+            record_login_failure(&mallory);
+        }
+        login_gate(&mallory).unwrap_err();
+        login_gate(&owner).unwrap(); // another client is not locked out
+    }
+
+    #[test]
+    fn login_key_uses_the_last_forwarded_hop_only_when_trusted() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.1.1.1, 9.9.9.9".parse().unwrap());
+        let peer: std::net::SocketAddr = "10.0.0.5:4000".parse().unwrap();
+        // SAFETY: tests in this module that touch the env run in one process;
+        // the variable is set and restored around the assertions.
+        unsafe { std::env::remove_var("TRUST_PROXY_HEADERS") };
+        assert_eq!(login_key("Bob", &headers, Some(peer)), "bob|10.0.0.5");
+        unsafe { std::env::set_var("TRUST_PROXY_HEADERS", "1") };
+        assert_eq!(login_key("Bob", &headers, Some(peer)), "bob|9.9.9.9");
+        unsafe { std::env::remove_var("TRUST_PROXY_HEADERS") };
     }
 
     #[test]

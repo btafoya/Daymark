@@ -754,6 +754,41 @@ mod sanitize_tests {
         assert!(clean.contains("hi"));
     }
 
+    /// Mutation-XSS shapes behind the ammonia advisories fixed by the 4.2 bump
+    /// (embedded SVG/MathML, `set`/`animate*` namespaces, CSS `url()`): none may
+    /// leave a live handler, script, style block or foreign-namespace element.
+    #[test]
+    fn strips_known_mutation_xss_shapes() {
+        for dirty in [
+            "<svg><animate onbegin=alert(1) attributeName=x dur=1s></svg>",
+            "<svg><set attributeName=onmouseover to=alert(1)></svg>",
+            "<math><mtext><table><mglyph><style><img src=x onerror=alert(1)>",
+            "<math><mi><svg><style><a title=\"</style><img src onerror=alert(1)>\">",
+            "<p style=\"background:URL(javascript:alert(1))\">x</p>",
+            "<p style=\"background:uRl('https://evil.example/x')\">x</p>",
+            "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\">",
+        ] {
+            let clean = super::sanitize_html(dirty).to_ascii_lowercase();
+            for bad in [
+                "onerror",
+                "onbegin",
+                "onmouseover",
+                "<style",
+                "<svg",
+                "<math",
+                "<animate",
+                "<set",
+                "javascript:",
+                "url(",
+            ] {
+                assert!(
+                    !clean.contains(bad),
+                    "{bad} survived in {clean:?} (from {dirty:?})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn keeps_safe_formatting() {
         let ok = "<b>bold</b> <a href=\"https://example.com\" rel=\"noopener\">link</a>";

@@ -46,6 +46,7 @@ APPKEY="11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
 
 DATABASE_URL="$TEST_DB_URL" \
 BIND_ADDR="127.0.0.1:$PORT" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn WEBHOOK_ALLOW_PRIVATE=1 \
+  ALLOW_REGISTRATION=1 TRUST_PROXY_HEADERS=1 DAV_MAX_BYTES=1048576 \
   setsid "$BIN" serve >"$DATA/server.log" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 150); do
@@ -1206,6 +1207,7 @@ for _ in $(seq 1 25); do
 done
 DATABASE_URL="$TEST_DB_URL" \
 BIND_ADDR="127.0.0.1:$PORT" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn WEBHOOK_ALLOW_PRIVATE=1 \
+  ALLOW_REGISTRATION=1 TRUST_PROXY_HEADERS=1 DAV_MAX_BYTES=1048576 \
   setsid "$BIN" serve >>"$DATA/server.log" 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 150); do curl -s -m 1 "$BASE/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
@@ -1252,5 +1254,87 @@ python3 "$ROOT/tests/interop/validate_responses.py" "$DATA/openapi.json" \
   "/api/search" get 200 "$DATA/r-search.json" \
   "/api/categories" get 200 "$DATA/r-categories.json" \
   || fail "response schema validation"
+
+# ============ security hardening (1.2.11) ============
+step "Disabled users lose session, bearer token and app-password access at once"
+register zed zed@example.com password123
+psql -q "$TEST_DB_URL" -c "UPDATE users SET is_admin = true WHERE username = 'zed'"
+ZED_ID=$(curl -s -b "$DATA/zed.jar" "$BASE/api/auth/me" | python3 -c "import json,sys;print(json.load(sys.stdin)['id'])")
+ZTOK=$(as zed POST /api/auth/tokens '{"name":"z","scopes":["full"]}' | field "['secret']")
+ZAPP=$(as zed POST /api/auth/app-passwords '{"name":"z"}' | field "['password']")
+[ -n "$ZTOK" ] && [ -n "$ZAPP" ] || fail "zed credentials not minted"
+[ "$(status admin PATCH "/api/admin/users/$ZED_ID" '{"disabled":true}')" = 200 ] || fail "disable zed"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -b "$DATA/zed.jar" "$BASE/api/auth/me")
+[ "$CODE" = 401 ] || fail "disabled user's session must 401, got $CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ZTOK" "$BASE/api/auth/me")
+[ "$CODE" = 401 ] || fail "disabled user's bearer token must 401, got $CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "zed:$ZAPP" -X PROPFIND -H 'Depth: 0' "$BASE/calendars")
+[ "$CODE" = 401 ] || fail "disabled user's app password must 401 on CalDAV, got $CODE"
+
+step "Login lockout is per client: an attacker cannot lock the owner out"
+register lockee lockee@example.com password123
+for _ in $(seq 1 11); do
+  curl -s -o /dev/null -H 'X-Forwarded-For: 203.0.113.9' -H 'content-type: application/json' \
+    -X POST "$BASE/api/auth/login" -d '{"username_or_email":"lockee","password":"wrong"}'
+done
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 203.0.113.9' -H 'content-type: application/json' \
+  -X POST "$BASE/api/auth/login" -d '{"username_or_email":"lockee","password":"password123"}')
+[ "$CODE" = 403 ] || fail "the attacking client should be locked out, got $CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 198.51.100.7' -H 'content-type: application/json' \
+  -X POST "$BASE/api/auth/login" -d '{"username_or_email":"lockee","password":"password123"}')
+[ "$CODE" = 200 ] || fail "the owner on another client must still log in, got $CODE"
+
+step "Security headers: CSP, Referrer-Policy"
+HDRS=$(curl -s -D- -o /dev/null "$BASE/login")
+echo "$HDRS" | grep -qi '^content-security-policy:.*frame-ancestors' || fail "missing Content-Security-Policy"
+echo "$HDRS" | grep -qi '^referrer-policy:' || fail "missing Referrer-Policy"
+
+step "Places proxy rejects place ids that are not plain tokens"
+OUT=$(as alice GET "/api/places/a%3Fb%2F..")
+echo "$OUT" | grep -qi "invalid place" || fail "place id with ? or / should be rejected as invalid, got: $OUT"
+
+step "Contact photo content type must be an image type"
+AB=$(as alice POST /api/addressbooks '{"slug":"hardening","name":"Hardening"}' | field "['id']")
+PC=$(as alice POST "/api/addressbooks/$AB/contacts" '{"full_name":"Photo Probe"}' | field "['id']")
+[ "$(status alice PUT "/api/contacts/$PC/photo" '{"content_type":"text/html","data":"PGI+"}')" = 400 ] \
+  || fail "text/html photo must 400"
+[ "$(status alice PUT "/api/contacts/$PC/photo" '{"content_type":"image/png","data":"iVBORw0KGgo="}')" = 200 ] \
+  || fail "image/png photo should be accepted"
+
+step "TOTP codes cannot be replayed"
+totp() { python3 - "$1" "$2" <<'PY'
+import sys,base64,hmac,hashlib,struct,time
+s=sys.argv[1]; secret=base64.b32decode(s+'='*(-len(s)%8)); step=int(time.time())//30+int(sys.argv[2])
+h=hmac.new(secret,struct.pack('>Q',step),hashlib.sha1).digest(); o=h[-1]&15
+print('%06d'%((struct.unpack('>I',h[o:o+4])[0]&0x7fffffff)%1000000))
+PY
+}
+register totpuser totpuser@example.com password123
+TSEC=$(as totpuser POST /api/auth/totp/setup | field "['secret_base32']")
+[ "$(status totpuser POST /api/auth/totp/verify "{\"code\":\"$(totp "$TSEC" 0)\"}")" = 200 ] || fail "totp confirm"
+NEXT=$(totp "$TSEC" 1)
+LOGIN="{\"username_or_email\":\"totpuser\",\"password\":\"password123\",\"totp_code\":\"$NEXT\"}"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -X POST "$BASE/api/auth/login" -d "$LOGIN")
+[ "$CODE" = 200 ] || fail "first login with a fresh TOTP code should 200, got $CODE"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -X POST "$BASE/api/auth/login" -d "$LOGIN")
+[ "$CODE" = 401 ] || fail "replayed TOTP code must 401, got $CODE"
+
+step "CalDAV PUT bodies are capped (DAV_MAX_BYTES)"
+head -c 2097152 /dev/zero | tr '\0' 'a' > "$DATA/big.ics"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$AUTH" -X PUT "$BASE/calendars/alice/work/big.ics" \
+  -H 'content-type: text/calendar' --data-binary @"$DATA/big.ics")
+[ "$CODE" = 413 ] || fail "oversized CalDAV PUT must 413, got $CODE"
+
+step "Self-registration is closed unless ALLOW_REGISTRATION=1"
+PORT2=$((PORT + 1))
+DATABASE_URL="$TEST_DB_URL" BIND_ADDR="127.0.0.1:$PORT2" APP_ENCRYPTION_KEY="$APPKEY" RUST_LOG=warn \
+  setsid "$BIN" serve >>"$DATA/server2.log" 2>&1 &
+SRV2_PID=$!
+for _ in $(seq 1 150); do curl -s -m 1 "http://127.0.0.1:$PORT2/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'content-type: application/json' \
+  -X POST "http://127.0.0.1:$PORT2/api/auth/register" \
+  -d '{"username":"stranger","email":"stranger@example.com","password":"password123"}')
+kill "$SRV2_PID" 2>/dev/null || true
+[ "$CODE" = 403 ] || fail "registration must be closed by default, got $CODE"
 
 echo "ALL INTEROP CHECKS PASSED"
