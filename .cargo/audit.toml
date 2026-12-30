@@ -2,11 +2,14 @@
 [advisories]
 ignore = [
     # Marvin timing attack in rsa 0.7.2, reached only through web-push ->
-    # jwt-simple; no patched release exists upstream. Revisit on a web-push bump.
-    # (rsa 0.9.10 in Cargo.lock is not compiled.)
+    # jwt-simple; no patched rsa release exists. Tried web-push 0.11 (2026-12-29):
+    # it moves to rsa 0.9.10 via jwt-simple -> superboring, still affected, so
+    # the bump was not taken. Revisit when jwt-simple drops RSA or rsa 0.10 ships.
+    # (rsa 0.9.10 in Cargo.lock is not compiled today.)
     "RUSTSEC-2023-0071",
-    # crypto-bigint timing variability, same web-push -> jwt-simple chain;
-    # needs an upstream release.
+    # crypto-bigint 0.5.5 timing variability, via k256/p256 0.13 (jwt-simple and
+    # our direct p256). Fixed only in crypto-bigint >=0.7.6, i.e. the RustCrypto
+    # 0.14 generation; also needs jwt-simple to move. Revisit then.
     "RUSTSEC-2026-0387",
     # libsqlite3-sys appears in Cargo.lock through sqlx's optional sqlite backend
     # but is not compiled (`cargo tree -i libsqlite3-sys` is empty).
